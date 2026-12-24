@@ -46,7 +46,7 @@ DEFAULT_CATEGORIES=[
     ("income_category","工资",10),("income_category","奖金",20),("income_category","投资收益",30),("income_category","报销",40),("income_category","红包",50),("income_category","其他收入",60),
     ("expense_category2","FOR Jerry",10),("expense_category2","FOR Flora",20),
 ]
-DEFAULT_MEMBERS=[("Jerry",10),("Flora",20)]
+DEFAULT_MEMBERS=[("Jerry",10),("Flora",20),("Jerry&Flora",30)]
 
 def init_db()->None:
     with sqlite3.connect(DB_PATH) as conn:
@@ -60,6 +60,10 @@ def init_db()->None:
                 if not conn.execute("SELECT 1 FROM members WHERE name=?",(name,)).fetchone():
                     conn.execute("INSERT INTO members(id,name,sort_order,is_active,updated_at) VALUES (lower(hex(randomblob(16))),?,?,?,?)",(name,order_no,1,now))
         conn.execute("UPDATE members SET is_active=0,updated_at=? WHERE name IN ('Flora & Jerry','Flora&Jerry') AND is_active=1",(now,))
+        if not conn.execute("SELECT 1 FROM members WHERE name=? LIMIT 1",("Jerry&Flora",)).fetchone():
+            conn.execute("INSERT INTO members(id,name,sort_order,is_active,updated_at) VALUES (lower(hex(randomblob(16))),?,?,?,?)",("Jerry&Flora",30,1,now))
+        else:
+            conn.execute("UPDATE members SET is_active=1,sort_order=30,updated_at=? WHERE name=? AND is_active=0",(now,"Jerry&Flora"))
         conn.execute("UPDATE categories SET is_active=0,updated_at=? WHERE type='beneficiary_category2' AND is_active=1",(now,))
         conn.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES('schema_version','3')",())
         conn.commit()
