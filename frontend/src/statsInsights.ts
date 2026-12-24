@@ -1,0 +1,260 @@
+import type { Transaction } from './types'
+
+const DAY_MS = 86_400_000
+
+const toUtcDate = (iso: string): Date => {
+  const [y, m, d] = iso.split('-').map(Number)
+  return new Date(Date.UTC(y || 2026, (m || 1) - 1, d || 1))
+}
+
+const fromUtcDate = (d: Date): string =>
+  `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+
+const sumCents = (tx: Transaction[], type: 'expense' | 'income'): number =>
+  tx.filter(t => t.type === type).reduce((s, t) => s + t.amount_cents, 0)
+
+function isFullCalendarMonth(start: string, end: string): boolean {
+  const s = toUtcDate(start)
+  const e = toUtcDate(end)
+  if (s.getUTCFullYear() !== e.getUTCFullYear() || s.getUTCMonth() !== e.getUTCMonth()) return false
+  if (s.getUTCDate() !== 1) return false
+  const lastDay = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + 1, 0)).getUTCDate()
+  return e.getUTCDate() === lastDay
+}
+
+export function previousPeriodRange(start: string, end: string): { start: string; end: string } {
+  const s = toUtcDate(start)
+  const e = toUtcDate(end)
+  if (isFullCalendarMonth(start, end)) {
+    const prevStart = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() - 1, 1))
+    const prevEnd = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth(), 0))
+    return { start: fromUtcDate(prevStart), end: fromUtcDate(prevEnd) }
+  }
+  const days = Math.max(1, Math.round((e.getTime() - s.getTime()) / DAY_MS) + 1)
+  const prevEnd = new Date(s.getTime() - DAY_MS)
+  const prevStart = new Date(prevEnd.getTime() - (days - 1) * DAY_MS)
+  return { start: fromUtcDate(prevStart), end: fromUtcDate(prevEnd) }
+}
+
+const calcDeltaPct = (curr: number, prev: number): number | null => {
+  if (prev === 0) return null
+  return Math.round(((curr - prev) / Math.abs(prev)) * 1000) / 10
+}
+
+export interface PeriodInsights {
+  expense: number
+  income: number
+  net: number
+  savingsRatePct: number | null
+  dailyAvgExpense: number
+  projectedExpense: number | null
+  elapsedDays: number
+  totalDays: number
+  expenseDeltaPct: number | null
+  incomeDeltaPct: number | null
+  netDeltaPct: number | null
+}
+
+export function computePeriodInsights(
+  allTransactions: Transaction[],
+  start: string,
+  end: string,
+  todayStr: string
+): PeriodInsights {
+  const active = allTransactions.filter(t => !t.is_deleted)
+  const currTx = active.filter(t => t.date >= start && t.date <= end)
+  const prev = previousPeriodRange(start, end)
+  const prevTx = active.filter(t => t.date >= prev.start && t.date <= prev.end)
+
+  const expense = sumCents(currTx, 'expense')
+  const income = sumCents(currTx, 'income')
+  const net = income - expense
+
+  const prevExpense = sumCents(prevTx, 'expense')
+  const prevIncome = sumCents(prevTx, 'income')
+  const prevNet = prevIncome - prevExpense
+
+  const sDate = toUtcDate(start)
+  const eDate = toUtcDate(end)
+  const tDate = toUtcDate(todayStr)
+  const totalDays = Math.max(1, Math.round((eDate.getTime() - sDate.getTime()) / DAY_MS) + 1)
+
+  const inProgress = tDate.getTime() >= sDate.getTime() && tDate.getTime() < eDate.getTime()
+  const elapsedDays = inProgress
+    ? Math.max(1, Math.round((tDate.getTime() - sDate.getTime()) / DAY_MS) + 1)
+    : totalDays
+
+  const dailyAvgExpense = Math.round(expense / elapsedDays)
+  const projectedExpense = inProgress ? Math.round((expense / elapsedDays) * totalDays) : null
+  const savingsRatePct = income > 0 ? Math.round((net / income) * 1000) / 10 : null
+
+  return {
+    expense,
+    income,
+    net,
+    savingsRatePct,
+    dailyAvgExpense,
+    projectedExpense,
+    elapsedDays,
+    totalDays,
+    expenseDeltaPct: calcDeltaPct(expense, prevExpense),
+    incomeDeltaPct: calcDeltaPct(income, prevIncome),
+    netDeltaPct: calcDeltaPct(net, prevNet),
+  }
+}
+
+export interface MonthlyTrendPoint {
+  month: string
+  label: string
+  expense: number
+  income: number
+  net: number
+}
+
+export function computeMonthlyTrend(
+  allTransactions: Transaction[],
+  endDateStr: string,
+  monthsCount = 6
+): { points: MonthlyTrendPoint[]; avgExpense: number } {
+  const active = allTransactions.filter(t => !t.is_deleted)
+  const e = toUtcDate(endDateStr)
+  const months: string[] = []
+  for (let i = monthsCount - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth() - i, 1))
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`)
+  }
+
+  const buckets = new Map<string, { expense: number; income: number }>()
+  for (const m of months) buckets.set(m, { expense: 0, income: 0 })
+
+  for (const tx of active) {
+    const m = tx.date.slice(0, 7)
+    const bucket = buckets.get(m)
+    if (!bucket) continue
+    if (tx.type === 'expense') bucket.expense += tx.amount_cents
+    else bucket.income += tx.amount_cents
+  }
+
+  const points: MonthlyTrendPoint[] = months.map(m => {
+    const b = buckets.get(m)!
+    const expenseYuan = Math.round(b.expense / 100)
+    const incomeYuan = Math.round(b.income / 100)
+    return {
+      month: m,
+      label: `${Number(m.slice(5, 7))}月`,
+      expense: expenseYuan,
+      income: incomeYuan,
+      net: incomeYuan - expenseYuan,
+    }
+  })
+
+  const activeMonths = points.filter(p => p.expense > 0 || p.income > 0)
+  const avgExpense = activeMonths.length
+    ? Math.round(activeMonths.reduce((s, p) => s + p.expense, 0) / activeMonths.length)
+    : 0
+
+  return { points, avgExpense }
+}
+
+export interface BalanceCurvePoint {
+  month: string
+  label: string
+  balance: number
+}
+
+export function computeCumulativeBalanceSeries(
+  allTransactions: Transaction[],
+  memberFilter: string,
+  endDateStr: string,
+  monthsCount = 6
+): BalanceCurvePoint[] {
+  const active = allTransactions
+    .filter(t => !t.is_deleted && (memberFilter === 'ALL' || t.member === memberFilter))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at))
+
+  const e = toUtcDate(endDateStr)
+  const months: string[] = []
+  for (let i = monthsCount - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth() - i, 1))
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`)
+  }
+
+  const points: BalanceCurvePoint[] = []
+  let idx = 0
+  let runningCents = 0
+  for (const m of months) {
+    while (idx < active.length && active[idx].date.slice(0, 7) <= m) {
+      const tx = active[idx]
+      runningCents += tx.type === 'income' ? tx.amount_cents : -tx.amount_cents
+      idx++
+    }
+    points.push({
+      month: m,
+      label: `${Number(m.slice(5, 7))}月`,
+      balance: Math.round(runningCents / 100),
+    })
+  }
+  return points
+}
+
+export function computeTopExpenses(txInRange: Transaction[], limit = 5): Transaction[] {
+  return txInRange
+    .filter(t => !t.is_deleted && t.type === 'expense')
+    .sort((a, b) => b.amount_cents - a.amount_cents || b.date.localeCompare(a.date))
+    .slice(0, limit)
+}
+
+export interface PayerBeneficiaryMatrix {
+  payers: string[]
+  beneficiaries: string[]
+  cells: Record<string, Record<string, number>>
+  rowTotals: Record<string, number>
+  colTotals: Record<string, number>
+  grandTotal: number
+}
+
+export function computePayerBeneficiaryMatrix(
+  txInRange: Transaction[],
+  memberNames: string[]
+): PayerBeneficiaryMatrix {
+  const expenses = txInRange.filter(t => !t.is_deleted && t.type === 'expense')
+  const payerSet = new Set(memberNames)
+  const benSet = new Set<string>()
+  const cells: Record<string, Record<string, number>> = {}
+  const rowTotals: Record<string, number> = {}
+  const colTotals: Record<string, number> = {}
+  let grandTotal = 0
+
+  for (const tx of expenses) {
+    const payer = tx.member || '未指定'
+    const ben = tx.category2 || '未分类'
+    payerSet.add(payer)
+    benSet.add(ben)
+    cells[payer] = cells[payer] || {}
+    cells[payer][ben] = (cells[payer][ben] || 0) + tx.amount_cents
+    rowTotals[payer] = (rowTotals[payer] || 0) + tx.amount_cents
+    colTotals[ben] = (colTotals[ben] || 0) + tx.amount_cents
+    grandTotal += tx.amount_cents
+  }
+
+  const payers = [...payerSet]
+  const beneficiaries = [...benSet].sort((a, b) => {
+    const rank = (name: string) => (name === 'FOR Jerry' ? 1 : name === 'FOR Flora' ? 2 : name.includes('Jerry') && name.includes('Flora') ? 3 : 4)
+    return rank(a) - rank(b) || a.localeCompare(b, 'zh-CN')
+  })
+
+  return { payers, beneficiaries, cells, rowTotals, colTotals, grandTotal }
+}
+
+export function groupIncomeByCategory(txInRange: Transaction[]): { name: string; value: number }[] {
+  const map: Record<string, number> = {}
+  txInRange
+    .filter(t => !t.is_deleted && t.type === 'income')
+    .forEach(t => {
+      const k = t.category1 || '未分类'
+      map[k] = (map[k] || 0) + t.amount_cents
+    })
+  return Object.entries(map)
+    .map(([name, value]) => ({ name, value: value / 100 }))
+    .sort((a, b) => b.value - a.value)
+}

@@ -1,4 +1,15 @@
-export const yuan = (cents: number) => `¥${(cents / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+export const yuan = (cents: number) => {
+  const rounded = Math.round(cents)
+  const abs = (Math.abs(rounded) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return rounded < 0 ? `-¥${abs}` : `¥${abs}`
+}
+export const signedYuan = (cents: number, kind?: 'expense' | 'income' | 'balance') => {
+  const rounded = Math.round(cents)
+  if (rounded === 0) return '¥0.00'
+  if (kind === 'expense') return `-${yuan(Math.abs(rounded))}`
+  if (kind === 'income') return `+${yuan(Math.abs(rounded))}`
+  return rounded > 0 ? `+${yuan(rounded)}` : yuan(rounded)
+}
 export const today = () => toDateInput(new Date())
 export const nowIso = () => new Date().toISOString()
 export const uid = () => {
