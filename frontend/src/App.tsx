@@ -2335,13 +2335,6 @@ function StatsPage({
           />
         </section>
 
-        <MonthlyPersonalCompareSection
-          compare={personalCompare}
-          monthNotes={monthNotes}
-          adminMode={adminMode}
-          onSaveNote={onSaveMonthNote}
-        />
-
         {(jerryForFlora > 0 || floraForJerry > 0) && (
           <section className="panel chart">
             <div className="panel-title">垫付往来小结</div>
@@ -2397,6 +2390,13 @@ function StatsPage({
           </div>
         ) : <div className="empty"><i className="empty-icon" aria-hidden="true">▦</i><span>当前区间没有支出交叉数据</span></div>}
         </section>
+
+        <MonthlyPersonalCompareSection
+          compare={personalCompare}
+          monthNotes={monthNotes}
+          adminMode={adminMode}
+          onSaveNote={onSaveMonthNote}
+        />
       </>}
     </div>
   )
