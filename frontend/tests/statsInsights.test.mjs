@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   computeCumulativeBalanceSeries,
+  computeJointShare,
   computeMonthlyTrend,
   computePayerBeneficiaryMatrix,
   computePeriodInsights,
@@ -112,4 +113,60 @@ test('groupIncomeByCategory groups income rows descending and ignores expenses/d
     { name: '工资', value: 1000 },
     { name: '其他收入', value: 200 },
   ])
+})
+
+test('computeJointShare conserves exact cents under default 5:4 split', () => {
+  const j = computeJointShare(100, 'Jerry')
+  const f = computeJointShare(100, 'Flora')
+  assert.deepEqual(j, { cents: 56, label: '5/9' })
+  assert.deepEqual(f, { cents: 44, label: '4/9' })
+  assert.equal(j.cents + f.cents, 100)
+  assert.equal(computeJointShare(1, 'Jerry').cents + computeJointShare(1, 'Flora').cents, 1)
+  assert.equal(computeJointShare(100, 'Jerry&Flora'), null)
+  assert.equal(computeJointShare(100, 'Other'), null)
+})
+
+test('computePeriodInsights attributes joint expenses 5:4 to personal savings rate and ignores transfers', () => {
+  const rows = [
+    tx('j-in', '2026-12-10', 'Jerry', 'income', 8106700),
+    tx('j-ex', '2026-12-12', 'Jerry', 'expense', 1286366),
+    tx('j-tr', '2026-12-15', 'Jerry', 'transfer', 2563939, { to_member: 'Jerry&Flora' }),
+    tx('f-in', '2026-12-10', 'Flora', 'income', 8132515),
+    tx('f-ex', '2026-12-12', 'Flora', 'expense', 2902315),
+    tx('f-tr', '2026-12-22', 'Flora', 'transfer', 2050925, { to_member: 'Jerry&Flora' }),
+    tx('jf-ex', '2026-12-14', 'Jerry&Flora', 'expense', 4149864),
+  ]
+
+  const all = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'ALL')
+  const jerry = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Jerry')
+  const flora = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Flora')
+  const joint = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Jerry&Flora')
+
+  // Personal expense/income/net cards stay strictly on own account
+  assert.equal(jerry.expense, 1286366)
+  assert.equal(flora.expense, 2902315)
+  // Attributed savings rate follows Scheme A (5:4)
+  assert.equal(jerry.savingsAttributedJointExpense, 2305480)
+  assert.equal(jerry.savingsShareLabel, '5/9')
+  assert.equal(jerry.savingsRatePct, 55.7)
+  assert.equal(flora.savingsAttributedJointExpense, 1844384)
+  assert.equal(flora.savingsShareLabel, '4/9')
+  assert.equal(flora.savingsRatePct, 41.6)
+  // Conservation check: Jerry + Flora attributed net === ALL net
+  assert.equal(jerry.savingsAttributedNet + flora.savingsAttributedNet, all.net)
+  assert.equal(all.savingsRatePct, 48.7)
+  assert.equal(all.savingsAttributedJointExpense, 0)
+  assert.equal(all.savingsShareLabel, null)
+  // Joint account has no income -> null savings rate
+  assert.equal(joint.isJointAccount, true)
+  assert.equal(joint.savingsRatePct, null)
+  assert.equal(joint.savingsAttributedJointExpense, 0)
+
+  // Monthly trend savingsRatePct stays consistent with overview card
+  const jerryTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Jerry')
+  const floraTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Flora')
+  const jointTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Jerry&Flora')
+  assert.equal(jerryTrend.points[1].savingsRatePct, jerry.savingsRatePct)
+  assert.equal(floraTrend.points[1].savingsRatePct, flora.savingsRatePct)
+  assert.equal(jointTrend.points[1].savingsRatePct, null)
 })
