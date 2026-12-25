@@ -65,6 +65,10 @@ class BudgetIn(BaseModel):
     updated_at: Optional[str] = None
 
 
+class MonthNoteIn(BaseModel):
+    note: str = ""
+
+
 class SyncRequest(BaseModel):
     device_id: str
     changes: list[TransactionIn] = []
@@ -864,6 +868,50 @@ async def save_budgets(
         await upsert_budget(db, item)
     rows = await raw_rows(db, "SELECT * FROM budgets ORDER BY scope_type, scope_key")
     return [row_budget(r) for r in rows]
+
+
+@app.get("/api/month-notes", response_model=list[dict])
+async def get_month_notes(request: Request):
+    rows = await raw_rows(
+        db_of(request),
+        "SELECT month, note, updated_at FROM month_notes ORDER BY month DESC",
+    )
+    return [{"month": r["month"], "note": r["note"], "updated_at": r["updated_at"]} for r in rows]
+
+
+@app.put("/api/month-notes/{month}", response_model=dict)
+async def save_month_note(
+    month: str,
+    request: Request,
+    body: MonthNoteIn,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise HTTPException(400, "月份格式无效，应为 YYYY-MM")
+    note = (body.note or "").strip()
+    if len(note) > 200:
+        raise HTTPException(400, "原因备注最多 200 个字")
+    now = utc_now()
+    db = db_of(request)
+    if not note:
+        await run_sql(db, "DELETE FROM month_notes WHERE month = ?", (month,))
+        return {"month": month, "note": "", "updated_at": now}
+    await run_sql(
+        db,
+        """
+        INSERT INTO month_notes(month, note, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(month) DO UPDATE SET
+            note=excluded.note,
+            updated_at=excluded.updated_at
+        """,
+        (month, note, now),
+    )
+    saved = await first_row(db, "SELECT month, note, updated_at FROM month_notes WHERE month = ? LIMIT 1", (month,))
+    if not saved:
+        raise HTTPException(500, "保存月度备注失败")
+    return {"month": saved["month"], "note": saved["note"], "updated_at": saved["updated_at"]}
 
 
 @app.get("/api/approvals", response_model=list[dict])

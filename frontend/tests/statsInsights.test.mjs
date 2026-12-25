@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   computeCumulativeBalanceSeries,
   computeJointShare,
+  computeMonthlyPersonalCompare,
   computeMonthlyTrend,
   computePayerBeneficiaryMatrix,
   computePeriodInsights,
@@ -162,11 +163,41 @@ test('computePeriodInsights attributes joint expenses 5:4 to personal savings ra
   assert.equal(joint.savingsRatePct, null)
   assert.equal(joint.savingsAttributedJointExpense, 0)
 
-  // Monthly trend savingsRatePct stays consistent with overview card
+  // Monthly trend aligns expense, net, and savingsRatePct under Scheme 1
   const jerryTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Jerry')
   const floraTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Flora')
   const jointTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Jerry&Flora')
+  assert.equal(jerryTrend.points[1].expense, 35918)
+  assert.equal(jerryTrend.points[1].net, 81067 - 35918)
   assert.equal(jerryTrend.points[1].savingsRatePct, jerry.savingsRatePct)
+  assert.equal(floraTrend.points[1].expense, 47467)
+  assert.equal(floraTrend.points[1].net, 81325 - 47467)
   assert.equal(floraTrend.points[1].savingsRatePct, flora.savingsRatePct)
   assert.equal(jointTrend.points[1].savingsRatePct, null)
+  assert.equal(jerryTrend.avgExpense, 35918)
+  assert.equal(floraTrend.avgExpense, 47467)
+
+  // Monthly personal compare excludes joint account and transfers
+  const cmp = computeMonthlyPersonalCompare(rows, '2026-12-31', 2)
+  assert.equal(cmp.rows[0].month, '2026-12')
+  assert.equal(cmp.rows[0].flora, 2902315)
+  assert.equal(cmp.rows[0].jerry, 1286366)
+  assert.equal(cmp.rows[0].diff, 2902315 - 1286366)
+  assert.equal(cmp.totalFlora, 2902315)
+  assert.equal(cmp.totalJerry, 1286366)
+  assert.equal(cmp.totalDiff, 2902315 - 1286366)
+})
+
+test('computePeriodInsights computes attributed netDeltaPct across periods', () => {
+  const rows = [
+    tx('nov-in', '2026-11-10', 'Jerry', 'income', 1000000),
+    tx('nov-ex', '2026-11-12', 'Jerry', 'expense', 200000),
+    tx('nov-jf', '2026-11-15', 'Jerry&Flora', 'expense', 360000), // Jerry 5/9 = 200000 -> net = 600000
+    tx('dec-in', '2026-12-10', 'Jerry', 'income', 1000000),
+    tx('dec-ex', '2026-12-12', 'Jerry', 'expense', 200000),
+    tx('dec-jf', '2026-12-15', 'Jerry&Flora', 'expense', 900000), // Jerry 5/9 = 500000 -> net = 300000
+  ]
+  const res = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Jerry')
+  assert.equal(res.savingsAttributedNet, 300000)
+  assert.equal(res.netDeltaPct, -50)
 })

@@ -261,9 +261,11 @@ test('StatsPage quick-range, admin-only budget editor save, sub-page detail, and
     assert.equal(all.find(b => b.scope_type === 'category1' && b.scope_key === 'Jerry::伙食支出')?.amount_cents, 200000)
   })
 
-  // StatsPage ALL shows 3 independent account budget cards; clicking Jerry opens Jerry's full budget center.
+  // StatsPage ALL shows 3 independent account budget cards and quick range 上月/本月/今年.
   fireEvent.click(screen.getByRole('button', { name: /统计/ }))
   assert.ok(screen.getByRole('group', { name: '快速设置时间范围' }))
+  assert.ok(screen.getByRole('button', { name: '上月' }))
+  assert.equal(screen.queryByRole('button', { name: '本周' }), null)
   assert.ok(screen.getByText('各账户月度预算'))
   fireEvent.click(screen.getByRole('button', { name: /Jerry.*2,500\.00/ }))
   assert.ok(screen.getByText('Jerry 月度预算中心'))
@@ -274,6 +276,9 @@ test('StatsPage quick-range, admin-only budget editor save, sub-page detail, and
   assert.equal(screen.queryByText('大额支出 Top 5'), null)
   fireEvent.click(screen.getByRole('button', { name: '返回统计概览' }))
   assert.ok(screen.getByText('Jerry 月度预算中心'))
+  fireEvent.click(screen.getByRole('button', { name: /对比与分担/ }))
+  assert.ok(screen.getByText('月度个人支出对比'))
+  assert.ok(screen.getByRole('button', { name: /点击补充本月主要原因/ }))
 
   // Theme toggle persists and sets data-theme.
   fireEvent.click(screen.getByRole('button', { name: /设置/ }))
