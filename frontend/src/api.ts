@@ -1,4 +1,4 @@
-import type { ApprovalRequest, AuthMember, Budget, Category, Member, MonthNote, Transaction } from './types'
+import type { AppSettings, ApprovalRequest, AssetEntry, AuthMember, Budget, Category, Member, MonthNote, Transaction } from './types'
 import { clearUserSession, readUserToken, saveUserSession } from './authPreferences'
 import { uid } from './utils'
 
@@ -90,6 +90,31 @@ export async function saveMonthNote(month: string, note: string) {
     method: 'PUT',
     body: JSON.stringify({ note }),
   })
+}
+export async function getAppSettings() { return request<AppSettings>('/app-settings') }
+export async function updateAppSettings(settings: AppSettings) {
+  return request<AppSettings>('/app-settings', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  })
+}
+export async function getAssets() {
+  return request<{ settings: AppSettings; entries: AssetEntry[] }>('/assets')
+}
+export async function createAsset(body: Omit<AssetEntry, 'id' | 'updated_at'>) {
+  return request<AssetEntry>('/assets', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+export async function updateAsset(id: string, body: Partial<Pick<AssetEntry, 'member' | 'name' | 'amount_cents' | 'include_in_savings'>>) {
+  return request<AssetEntry>(`/assets/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+export async function deleteAsset(id: string) {
+  return request<{ ok: boolean }>(`/assets/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 export async function loginAdmin(password: string) { const result = await request<{ access_token: string }>('/admin/login', { method: 'POST', body: JSON.stringify({ password }) }); setAdminToken(result.access_token) }
 export async function addCategory(body: Partial<Category>) { return request<Category>('/categories', { method: 'POST', body: JSON.stringify(body) }) }

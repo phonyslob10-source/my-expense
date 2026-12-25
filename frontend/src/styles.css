@@ -1838,3 +1838,85 @@ body{background:var(--bg);color:var(--ink)}
   :root:not([data-theme="light"]) .pc-dot.is-jerry,:root:not([data-theme="light"]) .pc-bar-jerry{background:#0a84ff}
   :root:not([data-theme="light"]) .pc-edit-link{color:#0a84ff}
 }
+
+/* ===== #11 Unified Single-Chevron Select Appearance ===== */
+select{
+  -webkit-appearance:none;
+  appearance:none;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8' fill='none'%3E%3Cpath d='M1.5 1.75L6 6.25L10.5 1.75' stroke='%238e8e93' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;
+  background-position:right 10px center;
+  background-size:11px 7px;
+  padding-right:28px !important;
+}
+select::-ms-expand{display:none}
+
+/* ===== #3 Drill-down buttons in Monthly Personal Compare ===== */
+.pc-amt-link{
+  padding:2px 4px;margin:-2px -4px;border-radius:6px;cursor:pointer;
+  color:var(--muted);font-size:max(11.5px,calc(12px * var(--font-scale)));
+  font-variant-numeric:tabular-nums;transition:background .12s;
+}
+.pc-amt-link strong{color:var(--ink);font-weight:700}
+.pc-amt-link:active{background:var(--surface-muted)}
+
+/* ===== #2 Joint Cockpit Card (trimmed) ===== */
+.joint-cockpit{display:grid;gap:12px}
+.jc-hero{
+  display:flex;align-items:flex-end;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:13px 14px;border-radius:14px;background:var(--surface-soft);border:1px solid var(--line);
+}
+.jc-hero small{display:block;font-size:max(11px,calc(12px * var(--font-scale)));color:var(--muted);font-weight:600}
+.jc-hero strong{display:block;font-size:max(22px,calc(26px * var(--font-scale)));font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin-top:2px}
+.jc-hero-meta{display:grid;gap:2px;text-align:right;font-size:max(11px,calc(11.5px * var(--font-scale)));color:var(--muted);font-variant-numeric:tabular-nums}
+.jc-runway-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.jc-runway-tile{padding:11px 12px;border-radius:13px;background:var(--surface-soft);border:1px solid var(--line);display:grid;gap:3px}
+.jc-runway-tile small{font-size:max(11px,calc(11.5px * var(--font-scale)));color:var(--muted);font-weight:600}
+.jc-runway-tile strong{font-size:max(17px,calc(19px * var(--font-scale)));font-weight:800;font-variant-numeric:tabular-nums}
+.jc-runway-tile span{font-size:max(11px,calc(11.5px * var(--font-scale)));color:var(--muted);font-variant-numeric:tabular-nums}
+.jc-warn{color:#d97706}
+.jc-ok{color:#059669}
+:root[data-theme="dark"] .jc-warn{color:#fbbf24}
+:root[data-theme="dark"] .jc-ok{color:#34d399}
+
+/* ===== #6 Assets Distribution Page ===== */
+.asset-page{display:grid;gap:0}
+.asset-hero-value{font-size:max(26px,calc(32px * var(--font-scale)));font-weight:800;letter-spacing:-.025em;font-variant-numeric:tabular-nums;margin:8px 0 10px}
+.asset-stack-bar{width:100%;height:10px;border-radius:999px;background:var(--surface-muted);overflow:hidden;display:flex;gap:2px}
+.asset-stack-bar>i{display:block;height:100%}
+.asset-stack-bar .is-cash,.pc-dot.is-cash,.asset-savings-track .is-cash{background:#10b981}
+.asset-stack-bar .is-pf,.pc-dot.is-pf{background:#f59e0b}
+.asset-stack-bar .is-other,.pc-dot.is-other{background:#6366f1}
+.pc-dot.is-jf{background:#6366f1}
+.asset-legend-row{display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;font-size:max(11.5px,calc(12px * var(--font-scale)));color:var(--muted);font-variant-numeric:tabular-nums}
+.asset-legend-row>span{display:inline-flex;align-items:center;gap:5px}
+.asset-acc-list,.asset-entry-list{display:flex;flex-direction:column}
+.asset-acc-row,.asset-entry-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 0;border-bottom:1px solid var(--line)}
+.asset-acc-row:last-child,.asset-entry-row:last-child{border-bottom:0;padding-bottom:2px}
+.asset-acc-row strong>i{margin-right:6px}
+.asset-acc-row small,.asset-entry-row small{display:block;font-size:max(11px,calc(11.5px * var(--font-scale)));color:var(--muted);margin-top:2px}
+.asset-acc-total{font-size:max(14.5px,calc(15.5px * var(--font-scale)));font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.asset-switch-label{display:inline-flex;align-items:center;gap:6px;font-size:max(11.5px,calc(12px * var(--font-scale)));color:var(--muted);cursor:pointer;white-space:nowrap}
+.asset-switch-label input{width:auto;margin:0;accent-color:#007aff}
+.asset-savings-list{display:grid;gap:10px;margin-top:10px}
+.asset-savings-item{display:grid;gap:5px}
+.asset-savings-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:max(11.5px,calc(12px * var(--font-scale)));font-variant-numeric:tabular-nums}
+.asset-savings-top>span:first-child{display:inline-flex;align-items:center;gap:6px;font-weight:600}
+.asset-savings-num strong{font-weight:800;color:var(--ink)}
+.asset-savings-num em{font-style:normal;font-weight:700;margin-left:5px}
+.asset-savings-num em.is-up{color:#059669}
+.asset-savings-num em.is-down{color:#dc2626}
+.asset-savings-track{width:100%;height:6px;border-radius:999px;background:var(--surface-muted);overflow:hidden}
+.asset-savings-track>i{display:block;height:100%;border-radius:999px;transition:width .3s ease}
+.asset-savings-track .is-jerry{background:#007aff}
+.asset-savings-track .is-flora{background:#f43f5e}
+.asset-inline-form{display:grid;gap:8px;padding:12px;margin:10px 0;border-radius:14px;background:var(--surface-soft);border:1px solid var(--line)}
+.asset-inline-form label{display:block;font-size:max(11.5px,calc(12px * var(--font-scale)));font-weight:600;color:var(--muted)}
+.asset-inline-form input,.asset-inline-form select{width:100%;margin-top:4px;font-size:16px;padding:8px 10px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface);color:var(--ink)}
+.asset-amt-btn{display:inline-flex;align-items:center;gap:7px;font-weight:750;color:var(--ink);font-variant-numeric:tabular-nums;padding:4px 6px;border-radius:8px}
+.asset-amt-btn.is-editable{cursor:pointer}
+.asset-amt-btn.is-editable:active{background:var(--surface-muted)}
+.asset-row-editor{display:flex;align-items:center;gap:5px}
+.asset-row-editor input{width:92px;font-size:16px;padding:5px 8px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--surface);color:var(--ink);font-variant-numeric:tabular-nums}
+.asset-row-editor button{padding:5px 9px;border-radius:8px;font-size:12px}
+.asset-row-trailing{display:inline-flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}

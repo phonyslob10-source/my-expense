@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { db } from './db'
 import { applyServerSnapshot, saveBudgetsLocally, saveTransactionLocally, syncTransactionBatch } from './transactionStore'
 import { applyFontSize, readFontSize, type FontSize } from './fontPreferences'
@@ -19,38 +19,37 @@ import { AuthSheet } from './AuthSheet'
 import { ApprovalsSheet } from './ApprovalsSheet'
 import { filterBills } from './billFilters'
 import { accountBalancesMap, balancesAfterTransactions } from './accountBalances'
-import { orderHomeAccounts } from './accountLayout'
+import { isJointAccountName, orderHomeAccounts } from './accountLayout'
+import {
+  formatSplitRatio,
+  readAppSettingsCache,
+  readAssetsCache,
+  splitWeightsFromSettings,
+  writeAppSettingsCache,
+  writeAssetsCache,
+} from './appSettings'
+import { JointCockpitCard } from './stats/JointCockpitCard'
+import { MonthlyPersonalCompareSection } from './stats/MonthlyPersonalCompareSection'
+import { AssetsDistributionPage } from './stats/AssetsDistributionPage'
 import { computeBudgetDashboard, type BudgetHealth, type BudgetRowItem } from './budgetInsights'
 import {
   computeCumulativeBalanceSeries,
+  computeJointCockpitMetrics,
   computeMonthlyPersonalCompare,
   computeMonthlyTrend,
   computePayerBeneficiaryMatrix,
   computePeriodInsights,
   computeTopExpenses,
   groupIncomeByCategory,
-  type MonthlyPersonalCompareRow,
 } from './statsInsights'
 import * as api from './api'
-import type { ApprovalRequest, AuthMember, Budget, Category, Member, Transaction, TxType } from './types'
+import type { AppSettings, ApprovalRequest, AssetEntry, AuthMember, Budget, Category, Member, Transaction, TxType } from './types'
 import { centsToInputString, nowIso, monthRange, parseYuanToCents, signedYuan, today, uid, yuan } from './utils'
-import {
-  Area,
-  AreaChart,
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ComposedChart,
-  Line,
-  Pie,
-  PieChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts'
+
+const LazyMonthlyTrendChart = lazy(() => import('./stats/StatsCharts').then(m => ({ default: m.MonthlyTrendChartCard })))
+const LazyBalanceCurveChart = lazy(() => import('./stats/StatsCharts').then(m => ({ default: m.BalanceCurveChartCard })))
+const LazyAccountBarChart = lazy(() => import('./stats/StatsCharts').then(m => ({ default: m.AccountBarChartCard })))
+const LazyPieSection = lazy(() => import('./stats/StatsCharts').then(m => ({ default: m.PieSectionCard })))
 
 const defaultTx = (): Partial<Transaction> => ({
   id: uid(),
@@ -68,9 +67,6 @@ const defaultTx = (): Partial<Transaction> => ({
   device_id: api.deviceId(),
   is_deleted: false,
 })
-
-const PIE_COLORS = ['#007AFF', '#34C759', '#FF9500', '#FF3B30', '#5AC8FA', '#AF52DE', '#30B0C7', '#FF6482', '#A2845E', '#32ADE6']
-const PIE_COLORS_DARK = ['#0A84FF', '#30D158', '#FF9F0A', '#FF453A', '#64D2FF', '#BF5AF2', '#40CBE0', '#FF6482', '#AC8E68', '#5E5CE6']
 
 const amountClass = (cents: number, kind: 'expense' | 'income' | 'balance' | 'transfer') =>
   cents === 0 ? 'is-zero' : kind
@@ -110,13 +106,6 @@ const compactAxisYuan = (value: number) => {
   if (abs >= 100000000) return `${sign}¥${(abs / 100000000).toFixed(1).replace(/\.0$/, '')}亿`
   if (abs >= 10000) return `${sign}¥${(abs / 10000).toFixed(abs >= 100000 ? 0 : 1).replace(/\.0$/, '')}万`
   return `${sign}¥${Math.round(abs).toLocaleString('zh-CN')}`
-}
-
-const compactPieYuan = (value: number) => {
-  const abs = Math.abs(value)
-  if (abs >= 100000000) return `¥${(abs / 100000000).toFixed(1).replace(/\.0$/, '')}亿`
-  if (abs >= 10000) return `¥${(abs / 10000).toFixed(1).replace(/\.0$/, '')}万`
-  return `¥${Math.round(abs).toLocaleString('zh-CN')}`
 }
 
 const formatDelta = (pct: number | null) => pct === null ? '无上期对比' : `较上期 ${pct > 0 ? '+' : ''}${pct}%`
@@ -174,6 +163,7 @@ interface BillPreset {
   category2?: string
   start?: string
   end?: string
+  sort?: string
   key: number
 }
 
@@ -209,6 +199,8 @@ export default function App() {
   const [budgets, setBudgets] = useState<Budget[]>([])
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [monthNotes, setMonthNotes] = useState<Record<string, string>>(readMonthNotesCache)
+  const [appSettings, setAppSettings] = useState<AppSettings>(readAppSettingsCache)
+  const [assets, setAssets] = useState<AssetEntry[]>(readAssetsCache)
   const [authEnabled, setAuthEnabled] = useState(false)
   const [currentUser, setCurrentUser] = useState<AuthMember | null>(() => readUserSession()?.member ?? null)
   const [authSheetOpen, setAuthSheetOpen] = useState(false)
@@ -277,11 +269,22 @@ export default function App() {
       else if (rejectedCount > 0) setToast(`有 ${rejectedCount} 笔无权修改的改动已拦截`)
       else setToast(count ? `已同步 ${count} 项` : '数据已同步')
       try {
-        const notesList = await api.getMonthNotes()
+        const [notesList, assetRes] = await Promise.all([
+          api.getMonthNotes(),
+          api.getAssets(),
+        ])
         const map: Record<string, string> = {}
         for (const item of notesList) map[item.month] = item.note
         setMonthNotes(map)
         writeMonthNotesCache(map)
+        if (assetRes?.settings) {
+          setAppSettings(assetRes.settings)
+          writeAppSettingsCache(assetRes.settings)
+        }
+        if (Array.isArray(assetRes?.entries)) {
+          setAssets(assetRes.entries)
+          writeAssetsCache(assetRes.entries)
+        }
       } catch {}
     } catch (e) {
       setToast(e instanceof Error ? e.message : '同步失败')
@@ -337,6 +340,58 @@ export default function App() {
     await saveTransactionLocally(tx)
     await reloadLocal()
     if (navigator.onLine) void sync()
+  }
+
+  const saveAppSettings = async (next: AppSettings) => {
+    if (!adminMode) {
+      setToast('分摊比例与公积金默认月额仅限管理员修改')
+      throw new Error('仅限管理员修改')
+    }
+    const saved = await api.updateAppSettings(next)
+    setAppSettings(saved)
+    writeAppSettingsCache(saved)
+    try {
+      const assetRes = await api.getAssets()
+      setAssets(assetRes.entries)
+      writeAssetsCache(assetRes.entries)
+    } catch {}
+    setToast('设置已保存并同步')
+  }
+
+  const createAsset = async (body: Omit<AssetEntry, 'id' | 'updated_at'>) => {
+    if (!adminMode) {
+      setToast('资产记录仅限管理员修改')
+      throw new Error('仅限管理员修改')
+    }
+    await api.createAsset(body)
+    const assetRes = await api.getAssets()
+    setAssets(assetRes.entries)
+    writeAssetsCache(assetRes.entries)
+    setToast('资产已新增')
+  }
+
+  const updateAsset = async (id: string, body: Partial<Pick<AssetEntry, 'member' | 'name' | 'amount_cents' | 'include_in_savings'>>) => {
+    if (!adminMode) {
+      setToast('资产记录仅限管理员修改')
+      throw new Error('仅限管理员修改')
+    }
+    await api.updateAsset(id, body)
+    const assetRes = await api.getAssets()
+    setAssets(assetRes.entries)
+    writeAssetsCache(assetRes.entries)
+    setToast('资产已更新')
+  }
+
+  const deleteAsset = async (id: string) => {
+    if (!adminMode) {
+      setToast('资产记录仅限管理员修改')
+      throw new Error('仅限管理员修改')
+    }
+    await api.deleteAsset(id)
+    const assetRes = await api.getAssets()
+    setAssets(assetRes.entries)
+    writeAssetsCache(assetRes.entries)
+    setToast('资产已删除')
   }
 
   const saveMonthNote = async (month: string, note: string) => {
@@ -673,12 +728,19 @@ export default function App() {
               members={members}
               budgets={budgets}
               monthNotes={monthNotes}
+              appSettings={appSettings}
+              assets={assets}
               currentUser={currentUser}
               adminMode={adminMode}
               isDark={isDark}
               onOpenTx={t => { setEditing(t); setPage('add') }}
               onOpenBudget={openBudgetEditor}
               onSaveMonthNote={saveMonthNote}
+              onSaveAppSettings={saveAppSettings}
+              onCreateAsset={createAsset}
+              onUpdateAsset={updateAsset}
+              onDeleteAsset={deleteAsset}
+              onToast={setToast}
               onJumpBills={p => { setBillPreset({ ...p, key: Date.now() }); setPage('list') }}
             />
           )}
@@ -686,6 +748,7 @@ export default function App() {
             <SettingsPage
               categories={categories}
               members={members}
+              appSettings={appSettings}
               adminMode={adminMode}
               setAdminMode={setAdminMode}
               currentUser={currentUser}
@@ -695,6 +758,7 @@ export default function App() {
               onLogoutUser={handleUserLogout}
               onOpenApprovals={() => setApprovalsSheetOpen(true)}
               onOpenBudget={openBudgetEditor}
+              onSaveAppSettings={saveAppSettings}
               onSync={sync}
               onToast={setToast}
               fontSize={fontSize}
@@ -1368,7 +1432,7 @@ function ListPage({
     setCategory2(preset.category2 ?? '')
     setStart(preset.start ?? '')
     setEnd(preset.end ?? '')
-    setSort('date')
+    setSort(preset.sort ?? 'date')
     if (preset.member || preset.category1 || preset.category2) setShowMoreFilters(true)
   }, [preset?.key])
 
@@ -1798,12 +1862,19 @@ function StatsPage({
   members,
   budgets,
   monthNotes,
+  appSettings,
+  assets,
   currentUser,
   adminMode,
   isDark,
   onOpenTx,
   onOpenBudget,
   onSaveMonthNote,
+  onSaveAppSettings,
+  onCreateAsset,
+  onUpdateAsset,
+  onDeleteAsset,
+  onToast,
   onJumpBills,
 }: {
   transactions: Transaction[]
@@ -1811,15 +1882,22 @@ function StatsPage({
   members: Member[]
   budgets: Budget[]
   monthNotes: Record<string, string>
+  appSettings: AppSettings
+  assets: AssetEntry[]
   currentUser: AuthMember | null
   adminMode: boolean
   isDark: boolean
   onOpenTx: (t: Transaction) => void
   onOpenBudget: (account?: string) => void
   onSaveMonthNote: (month: string, note: string) => Promise<void>
+  onSaveAppSettings: (next: AppSettings) => Promise<void>
+  onCreateAsset: (body: Omit<AssetEntry, 'id' | 'updated_at'>) => Promise<void>
+  onUpdateAsset: (id: string, body: Partial<Pick<AssetEntry, 'member' | 'name' | 'amount_cents' | 'include_in_savings'>>) => Promise<void>
+  onDeleteAsset: (id: string) => Promise<void>
+  onToast: (msg: string) => void
   onJumpBills: (preset: Omit<BillPreset, 'key'>) => void
 }) {
-  type StatsSubView = 'overview' | 'trend' | 'structure' | 'compare'
+  type StatsSubView = 'overview' | 'trend' | 'structure' | 'compare' | 'assets'
   const [statsView, setStatsView] = useState<StatsSubView>('overview')
   const [start, setStart] = useState(monthRange().start)
   const [end, setEnd] = useState(monthRange().end)
@@ -1862,12 +1940,21 @@ function StatsPage({
     () => (statsAccount === 'ALL' ? 0 : sum(tx.filter(t => t.type === 'transfer' && t.to_member === statsAccount))),
     [tx, statsAccount]
   )
-  const insights = useMemo(() => computePeriodInsights(transactions, start, end, today(), statsAccount), [transactions, start, end, statsAccount])
-  const trend = useMemo(() => computeMonthlyTrend(transactions, end, trendMonths, statsAccount), [transactions, end, trendMonths, statsAccount])
+  const splitWeights = useMemo(() => splitWeightsFromSettings(appSettings), [appSettings])
+  const splitRatioLabel = formatSplitRatio(splitWeights)
+  const insights = useMemo(() => computePeriodInsights(transactions, start, end, today(), statsAccount, splitWeights), [transactions, start, end, statsAccount, splitWeights])
+  const trend = useMemo(() => computeMonthlyTrend(transactions, end, trendMonths, statsAccount, splitWeights), [transactions, end, trendMonths, statsAccount, splitWeights])
   const balanceSeries = useMemo(() => computeCumulativeBalanceSeries(transactions, balanceAccount, end, trendMonths), [transactions, balanceAccount, end, trendMonths])
+  const jointCockpit = useMemo(() => computeJointCockpitMetrics(transactions, end, 6), [transactions, end])
   const topExpenses = useMemo(() => computeTopExpenses(scopedTx, 5), [scopedTx])
   const matrix = useMemo(() => computePayerBeneficiaryMatrix(tx, activeMembers.map(m => m.name)), [tx, activeMembers])
   const personalCompare = useMemo(() => computeMonthlyPersonalCompare(transactions, end, 6), [transactions, end])
+  const totalAssetsCents = useMemo(() => {
+    const cashMap = accountBalancesMap(transactions)
+    const cashTotal = ['Jerry', 'Flora', 'Jerry&Flora'].reduce((s, a) => s + (cashMap.get(a) ?? 0), 0)
+    const extraTotal = assets.reduce((s, e) => s + e.amount_cents, 0)
+    return cashTotal + extraTotal
+  }, [transactions, assets])
   const budgetDashboard = useMemo(
     () => computeBudgetDashboard(transactions, budgets, categories, members, end, today(), statsAccount),
     [transactions, budgets, categories, members, end, statsAccount]
@@ -1969,6 +2056,8 @@ function StatsPage({
           ))}
         </div>
 
+        {isJointAccountName(statsAccount) && <JointCockpitCard metrics={jointCockpit} />}
+
         <div className="two-cards stats-kpi-grid">
           <div className="stat-card kpi-expense">
             <small><i className="kpi-dot" />总支出</small>
@@ -2016,7 +2105,7 @@ function StatsPage({
             <div className="health-bar-track"><i style={{ width: `${savingsBarPct}%` }} /></div>
             <span className="health-sub">
               {insights.isJointAccount && insights.income === 0
-                ? '已按 5:4 归入个人'
+                ? `已按 ${splitRatioLabel} 归入个人`
                 : insights.income <= 0
                   ? '当前区间暂无收入'
                   : '净结余 ÷ 总收入'}
@@ -2043,7 +2132,7 @@ function StatsPage({
             <button type="button" className="stats-entry-row" onClick={() => openDeepSection('trend')}>
               <i className="entry-icon is-indigo" aria-hidden="true">↗</i>
               <div className="stats-entry-copy">
-                <strong>趋势与资产</strong>
+                <strong>收支与结余趋势</strong>
                 <small>月度收支趋势 · 累计余额曲线 · 月度明细表</small>
                 <span className="stats-entry-meta">
                   {trend.avgExpense > 0 ? `月均支出 ${compactAxisYuan(trend.avgExpense)}` : '近 6 / 12 月变化'}
@@ -2069,9 +2158,21 @@ function StatsPage({
               <i className="entry-icon is-emerald" aria-hidden="true">▦</i>
               <div className="stats-entry-copy">
                 <strong>对比与分担</strong>
-                <small>按账户对比 · 谁付钱 × 给谁花 · 垫付差额</small>
+                <small>按账户对比 · 垫付差额 · 交叉表 · 月度原因</small>
                 <span className="stats-entry-meta">
                   {matrix.grandTotal > 0 ? `交叉合计 ${compactAxisYuan(matrix.grandTotal / 100)}` : `${activeMembers.length} 个账户横评`}
+                </span>
+              </div>
+              <span className="stats-entry-chevron" aria-hidden="true">›</span>
+            </button>
+
+            <button type="button" className="stats-entry-row" onClick={() => openDeepSection('assets')}>
+              <i className="entry-icon is-violet" aria-hidden="true">◈</i>
+              <div className="stats-entry-copy">
+                <strong>总资产分布</strong>
+                <small>净资产汇总 · 公积金自动记账 · 含公积金储蓄率</small>
+                <span className="stats-entry-meta">
+                  净资产 {compactAxisYuan(totalAssetsCents / 100)}
                 </span>
               </div>
               <span className="stats-entry-chevron" aria-hidden="true">›</span>
@@ -2083,9 +2184,10 @@ function StatsPage({
   }
 
   const subTitleMap: Record<Exclude<StatsSubView, 'overview'>, string> = {
-    trend: '趋势与资产',
+    trend: '收支与结余趋势',
     structure: '结构与榜单',
     compare: '对比与分担',
+    assets: '总资产分布',
   }
 
   const nonZeroTrend = trend.points.filter(p => p.expense > 0)
@@ -2112,7 +2214,7 @@ function StatsPage({
 
       {renderDateControls('深度分析时间范围')}
 
-      {statsView !== 'compare' && (
+      {statsView !== 'compare' && statsView !== 'assets' && (
         <div className="stats-account-bar" role="group" aria-label="深度分析账户筛选">
           <button type="button" className={statsAccount === 'ALL' ? 'selected' : ''} onClick={() => selectGlobalAccount('ALL')}>全部账户</button>
           {activeMembers.map(m => (
@@ -2134,7 +2236,7 @@ function StatsPage({
           <div className="panel-title-wrap">
             <div className="panel-title">月度收支趋势</div>
             {insights.savingsShareLabel && <span className="hint" style={{ margin: 0 }}>含共同 {insights.savingsShareLabel}</span>}
-            {insights.isJointAccount && <span className="hint" style={{ margin: 0 }}>共同支出按 5:4 归入个人</span>}
+            {insights.isJointAccount && <span className="hint" style={{ margin: 0 }}>共同支出按 {splitRatioLabel} 归入个人</span>}
           </div>
           <div className="mini-toggle" role="group" aria-label="趋势时间范围">
             <button type="button" className={trendMonths === 6 ? 'selected' : ''} onClick={() => setTrendMonths(6)}>近6月</button>
@@ -2142,43 +2244,17 @@ function StatsPage({
           </div>
         </div>
         {trend.points.some(p => p.expense > 0 || p.income > 0) ? (
-          <>
-            <div className="trend-wrap">
-              <ResponsiveContainer width="100%" height={220}>
-                <ComposedChart data={trend.points} margin={{ top: 12, right: 8, left: -12, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="trendExpGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#10b981" /><stop offset="100%" stopColor="#059669" />
-                    </linearGradient>
-                    <linearGradient id="trendIncGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#f87171" /><stop offset="100%" stopColor="#dc2626" />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
-                  <XAxis dataKey="label" tick={{ fontSize: 11, fill: axisTickColor }} axisLine={false} tickLine={false} />
-                  <YAxis tickFormatter={compactAxisYuan} tick={{ fontSize: 10, fill: axisTickColor }} axisLine={false} tickLine={false} width={56} />
-                  <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [moneyLabel(Number(v)), String(name)]} />
-                  {trend.avgExpense > 0 && (
-                    <ReferenceLine
-                      y={trend.avgExpense}
-                      stroke={isDark ? '#34d399' : '#059669'}
-                      strokeDasharray="4 4"
-                      strokeOpacity={0.75}
-                    />
-                  )}
-                  <Bar dataKey="expense" name="支出" fill="url(#trendExpGrad)" radius={[5, 5, 2, 2]} maxBarSize={18} />
-                  <Bar dataKey="income" name="收入" fill="url(#trendIncGrad)" radius={[5, 5, 2, 2]} maxBarSize={18} />
-                  <Line type="monotone" dataKey="net" name="净结余" stroke={netStroke} strokeWidth={2.2} dot={{ r: 3, fill: netStroke, stroke: isDark ? '#0f172a' : '#fff', strokeWidth: 1.5 }} activeDot={{ r: 5 }} />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="chart-legend">
-              <span><i className="legend-square expense-square" />支出</span>
-              <span><i className="legend-square income-square" />收入</span>
-              <span><i className="legend-line net-line" />净结余</span>
-              {trend.avgExpense > 0 && <span className="legend-avg"><i className="legend-line avg-line" />月均支出 {compactAxisYuan(trend.avgExpense)}</span>}
-            </div>
-          </>
+          <Suspense fallback={<div className="empty"><span>图表加载中…</span></div>}>
+            <LazyMonthlyTrendChart
+              points={trend.points}
+              avgExpense={trend.avgExpense}
+              isDark={isDark}
+              axisTickColor={axisTickColor}
+              gridStroke={gridStroke}
+              netStroke={netStroke}
+              tooltipStyle={tooltipStyle}
+            />
+          </Suspense>
         ) : <div className="empty"><i className="empty-icon" aria-hidden="true">▤</i><span>暂无月度收支数据</span></div>}
         </section>
 
@@ -2204,26 +2280,16 @@ function StatsPage({
           </select>
         </div>
         {balanceSeries.length ? (
-          <>
-            <div className="trend-wrap">
-              <ResponsiveContainer width="100%" height={200}>
-                <AreaChart data={balanceSeries} margin={{ top: 12, right: 10, left: -10, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="balAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={netStroke} stopOpacity={isDark ? 0.28 : 0.2} />
-                      <stop offset="100%" stopColor={netStroke} stopOpacity={0.01} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
-                  <XAxis dataKey="label" tick={{ fontSize: 11, fill: axisTickColor }} axisLine={false} tickLine={false} />
-                  <YAxis tickFormatter={compactAxisYuan} tick={{ fontSize: 10, fill: axisTickColor }} axisLine={false} tickLine={false} width={58} />
-                  <Tooltip contentStyle={tooltipStyle} formatter={(v) => [moneyLabel(Number(v)), '累计余额']} />
-                  <Area type="monotone" dataKey="balance" stroke={netStroke} strokeWidth={2.4} fill="url(#balAreaGrad)" dot={{ r: 3, fill: netStroke, stroke: isDark ? '#0f172a' : '#fff', strokeWidth: 1.5 }} activeDot={{ r: 5 }} />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="curve-footnote">期末累计余额 <strong>{yuan((balanceSeries[balanceSeries.length - 1]?.balance || 0) * 100)}</strong></div>
-          </>
+          <Suspense fallback={<div className="empty"><span>图表加载中…</span></div>}>
+            <LazyBalanceCurveChart
+              series={balanceSeries}
+              isDark={isDark}
+              axisTickColor={axisTickColor}
+              gridStroke={gridStroke}
+              netStroke={netStroke}
+              tooltipStyle={tooltipStyle}
+            />
+          </Suspense>
         ) : <div className="empty">暂无余额数据。</div>}
         </section>
 
@@ -2235,7 +2301,7 @@ function StatsPage({
                 <span className="hint" style={{ margin: 0 }}>含共同 {insights.savingsShareLabel}</span>
               )}
               {insights.isJointAccount && (
-                <span className="hint" style={{ margin: 0 }}>共同支出按 5:4 归入个人</span>
+                <span className="hint" style={{ margin: 0 }}>共同支出按 {splitRatioLabel} 归入个人</span>
               )}
             </div>
             <div className="matrix-wrap">
@@ -2284,55 +2350,59 @@ function StatsPage({
         </section>
 
         <div id="sec-pies">
-      <PieSection
-        title="支出分类1"
-        centerLabel="总支出"
-        isDark={isDark}
-        tooltipStyle={tooltipStyle}
-        data={groupBy(filtered1, 'category1')}
-        account={account1}
-        setAccount={setAccount1}
-        members={members}
-        onSelectSlice={name => onJumpBills({ type: 'expense', member: account1 === 'ALL' ? '' : account1, category1: name === '未分类' ? '' : name, start, end })}
-      />
-      <PieSection
-        title="支出分类2"
-        centerLabel="总支出"
-        isDark={isDark}
-        tooltipStyle={tooltipStyle}
-        data={groupBy(filtered2, 'category2')}
-        account={account2}
-        setAccount={setAccount2}
-        members={members}
-        onSelectSlice={name => onJumpBills({ type: 'expense', member: account2 === 'ALL' ? '' : account2, category2: name === '未分类' ? '' : name, start, end })}
-      />
-      <PieSection
-        title="收入构成"
-        centerLabel="总收入"
-        emptyText="当前区间没有收入"
-        isDark={isDark}
-        tooltipStyle={tooltipStyle}
-        data={groupIncomeByCategory(filteredIncome)}
-        account={incomeAccount}
-        setAccount={setIncomeAccount}
-        members={members}
-        onSelectSlice={name => onJumpBills({ type: 'income', member: incomeAccount === 'ALL' ? '' : incomeAccount, category1: name === '未分类' ? '' : name, start, end })}
-      />
+      <Suspense fallback={<div className="empty"><span>图表加载中…</span></div>}>
+        <LazyPieSection
+          title="支出分类1"
+          centerLabel="总支出"
+          isDark={isDark}
+          tooltipStyle={tooltipStyle}
+          data={groupBy(filtered1, 'category1')}
+          account={account1}
+          setAccount={setAccount1}
+          members={members}
+          onSelectSlice={name => onJumpBills({ type: 'expense', member: account1 === 'ALL' ? '' : account1, category1: name === '未分类' ? '' : name, start, end })}
+        />
+        <LazyPieSection
+          title="支出分类2"
+          centerLabel="总支出"
+          isDark={isDark}
+          tooltipStyle={tooltipStyle}
+          data={groupBy(filtered2, 'category2')}
+          account={account2}
+          setAccount={setAccount2}
+          members={members}
+          onSelectSlice={name => onJumpBills({ type: 'expense', member: account2 === 'ALL' ? '' : account2, category2: name === '未分类' ? '' : name, start, end })}
+        />
+        <LazyPieSection
+          title="收入构成"
+          centerLabel="总收入"
+          emptyText="当前区间没有收入"
+          isDark={isDark}
+          tooltipStyle={tooltipStyle}
+          data={groupIncomeByCategory(filteredIncome)}
+          account={incomeAccount}
+          setAccount={setIncomeAccount}
+          members={members}
+          onSelectSlice={name => onJumpBills({ type: 'income', member: incomeAccount === 'ALL' ? '' : incomeAccount, category1: name === '未分类' ? '' : name, start, end })}
+        />
+      </Suspense>
         </div>
       </>}
 
       {statsView === 'compare' && <>
         <section id="sec-compare" className="panel chart">
           <div className="panel-head"><div className="panel-title">按账户对比</div><span className="hint" style={{ margin: 0 }}>全账户横评</span></div>
-          <AccountBarChart
-            isDark={isDark}
-            tooltipStyle={tooltipStyle}
-            data={activeMembers.map(m => ({
-              name: m.name,
-              支出: Math.round(sum(tx.filter(t => t.member === m.name && t.type === 'expense')) / 100),
-              收入: Math.round(sum(tx.filter(t => t.member === m.name && t.type === 'income')) / 100),
-            }))}
-          />
+          <Suspense fallback={<div className="empty"><span>图表加载中…</span></div>}>
+            <LazyAccountBarChart
+              isDark={isDark}
+              tooltipStyle={tooltipStyle}
+              data={activeMembers.map(m => ({
+                name: m.name,
+                支出: Math.round(sum(tx.filter(t => t.member === m.name && t.type === 'expense')) / 100),
+                收入: Math.round(sum(tx.filter(t => t.member === m.name && t.type === 'income')) / 100),
+              }))}
+            />
+          </Suspense>
         </section>
 
         {(jerryForFlora > 0 || floraForJerry > 0) && (
@@ -2396,157 +2466,27 @@ function StatsPage({
           monthNotes={monthNotes}
           adminMode={adminMode}
           onSaveNote={onSaveMonthNote}
+          onDrillDown={onJumpBills}
         />
       </>}
-    </div>
-  )
-}
 
-function formatMonthRangeTag(rows: MonthlyPersonalCompareRow[]): string {
-  if (!rows.length) return ''
-  const newest = rows[0].month
-  const oldest = rows[rows.length - 1].month
-  if (oldest.slice(0, 4) === newest.slice(0, 4)) return `${oldest} ~ ${newest.slice(5, 7)}`
-  return `${oldest} ~ ${newest}`
-}
-
-function CompareDiffPill({ diff }: { diff: number }) {
-  if (Math.abs(diff) < 20000) {
-    const label = diff === 0 ? '已持平' : `几乎持平 · ${diff > 0 ? '+' : '-'}${moneyLabel(Math.abs(diff) / 100)}`
-    return <span className="pc-diff-pill is-flat">{label}</span>
-  }
-  if (diff > 0) return <span className="pc-diff-pill is-flora">F 多 {yuan(diff)}</span>
-  return <span className="pc-diff-pill is-jerry">J 多 {yuan(Math.abs(diff))}</span>
-}
-
-function MonthlyPersonalCompareSection({
-  compare,
-  monthNotes,
-  adminMode,
-  onSaveNote,
-}: {
-  compare: { rows: MonthlyPersonalCompareRow[]; totalFlora: number; totalJerry: number; totalDiff: number }
-  monthNotes: Record<string, string>
-  adminMode: boolean
-  onSaveNote: (month: string, note: string) => Promise<void>
-}) {
-  const [editingMonth, setEditingMonth] = useState<string | null>(null)
-  const [draft, setDraft] = useState('')
-  const [savingMonth, setSavingMonth] = useState<string | null>(null)
-  const [saveErr, setSaveErr] = useState('')
-
-  useEffect(() => {
-    if (!adminMode) {
-      setEditingMonth(null)
-      setSaveErr('')
-    }
-  }, [adminMode])
-
-  const startEdit = (month: string) => {
-    setEditingMonth(month)
-    setDraft(monthNotes[month] || '')
-    setSaveErr('')
-  }
-
-  const submitEdit = async (month: string) => {
-    if (savingMonth) return
-    setSavingMonth(month)
-    setSaveErr('')
-    try {
-      await onSaveNote(month, draft.trim())
-      setEditingMonth(null)
-    } catch (e) {
-      setSaveErr(e instanceof Error ? e.message : '保存失败')
-    } finally {
-      setSavingMonth(null)
-    }
-  }
-
-  const visibleRows = compare.rows.filter(r => r.flora > 0 || r.jerry > 0 || Boolean(monthNotes[r.month]))
-
-  return (
-    <section className="panel chart pc-section" aria-label="月度个人支出对比">
-      <div className="panel-head pc-head">
-        <div>
-          <div className="panel-title">月度个人支出对比</div>
-          <small className="pc-subtitle">不含共同账户 · 差额 = Flora − Jerry{!adminMode ? ' · 原因仅管理员可改' : ''}</small>
-        </div>
-        {visibleRows.length > 0 && <span className="pc-range-tag">{formatMonthRangeTag(visibleRows)}</span>}
-      </div>
-
-      {visibleRows.length > 0 ? (
-        <>
-          <div className="pc-summary-strip">
-            <div className="pc-summary-totals">
-              <span><i className="pc-dot is-flora" />F {yuan(compare.totalFlora)}</span>
-              <span><i className="pc-dot is-jerry" />J {yuan(compare.totalJerry)}</span>
-            </div>
-            <CompareDiffPill diff={compare.totalDiff} />
-          </div>
-
-          <div className="pc-list">
-            {visibleRows.map(r => {
-              const total = r.flora + r.jerry
-              const fPct = total > 0 ? Math.round((r.flora / total) * 100) : 50
-              const jPct = 100 - fPct
-              const note = monthNotes[r.month] || ''
-              const isEditing = editingMonth === r.month && adminMode
-              return (
-                <div className="pc-item" key={r.month}>
-                  <div className="pc-item-top">
-                    <strong className="pc-month">{r.month}</strong>
-                    <CompareDiffPill diff={r.diff} />
-                  </div>
-                  <div className="pc-bar-track" aria-hidden="true">
-                    {total > 0 ? (
-                      <>
-                        {r.flora > 0 && <i className="pc-bar-flora" style={{ width: `${fPct}%` }} />}
-                        {r.jerry > 0 && <i className="pc-bar-jerry" style={{ width: `${jPct}%` }} />}
-                      </>
-                    ) : <i className="pc-bar-empty" />}
-                  </div>
-                  <div className="pc-amounts">
-                    <span>Flora <strong>{yuan(r.flora)}</strong></span>
-                    <span><strong>{yuan(r.jerry)}</strong> Jerry</span>
-                  </div>
-
-                  {isEditing ? (
-                    <div className="pc-note-editor">
-                      <input
-                        type="text"
-                        aria-label={`${r.month}主要原因`}
-                        value={draft}
-                        maxLength={200}
-                        placeholder="写下本月差额的主要原因（留空则清空）"
-                        onChange={e => setDraft(e.target.value)}
-                      />
-                      {saveErr && <div className="pc-note-err">{saveErr}</div>}
-                      <div className="pc-note-actions">
-                        <button type="button" className="secondary" disabled={Boolean(savingMonth)} onClick={() => setEditingMonth(null)}>取消</button>
-                        <button type="button" className="primary" disabled={Boolean(savingMonth)} onClick={() => void submitEdit(r.month)}>
-                          {savingMonth === r.month ? '保存中…' : '保存'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : adminMode ? (
-                    <button type="button" className="pc-note-box is-editable" onClick={() => startEdit(r.month)}>
-                      <span className={note ? '' : 'is-placeholder'}>{note || '点击补充本月主要原因…'}</span>
-                      <span className="pc-edit-link">编辑</span>
-                    </button>
-                  ) : note ? (
-                    <div className="pc-note-box">
-                      <span>{note}</span>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })}
-          </div>
-        </>
-      ) : (
-        <div className="empty"><i className="empty-icon" aria-hidden="true">▤</i><span>近 6 个月暂无个人支出记录</span></div>
+      {statsView === 'assets' && (
+        <AssetsDistributionPage
+          transactions={transactions}
+          assets={assets}
+          settings={appSettings}
+          start={start}
+          end={end}
+          todayStr={today()}
+          adminMode={adminMode}
+          onSaveSettings={onSaveAppSettings}
+          onCreateAsset={onCreateAsset}
+          onUpdateAsset={onUpdateAsset}
+          onDeleteAsset={onDeleteAsset}
+          onToast={onToast}
+        />
       )}
-    </section>
+    </div>
   )
 }
 
@@ -2559,146 +2499,10 @@ function groupBy(tx: Transaction[], field: 'category1' | 'category2') {
   return Object.entries(map).map(([name, value]) => ({ name, value: value / 100 })).sort((a, b) => b.value - a.value)
 }
 
-function PieSection({
-  title,
-  data,
-  account,
-  setAccount,
-  members,
-  centerLabel = '总支出',
-  emptyText = '当前区间没有支出',
-  isDark,
-  tooltipStyle,
-  onSelectSlice,
-}: {
-  title: string
-  data: { name: string; value: number }[]
-  account: string
-  setAccount: (v: string) => void
-  members: Member[]
-  centerLabel?: string
-  emptyText?: string
-  isDark: boolean
-  tooltipStyle: Record<string, unknown>
-  onSelectSlice?: (name: string) => void
-}) {
-  const total = data.reduce((s, d) => s + d.value, 0)
-  const palette = isDark ? PIE_COLORS_DARK : PIE_COLORS
-  return (
-    <section className="panel chart">
-      <div className="chart-head">
-        <div className="panel-title">{title}</div>
-        <select value={account} onChange={e => setAccount(e.target.value)}>
-          <option value="ALL">账户及合计</option>
-          {members.filter(m => m.is_active).map(m => <option key={m.id} value={m.name}>{m.name}</option>)}
-        </select>
-      </div>
-      {data.length ? (
-        <>
-          <div className="pie-wrap">
-            <div className="pie-center-label">
-              <small>{centerLabel}</small>
-              <strong>{moneyLabel(total)}</strong>
-            </div>
-            <ResponsiveContainer width="100%" height={240}>
-              <PieChart>
-                <Pie
-                  data={data}
-                  dataKey="value"
-                  nameKey="name"
-                  cx="50%"
-                  cy="50%"
-                  outerRadius={90}
-                  innerRadius={54}
-                  cornerRadius={6}
-                  paddingAngle={3}
-                  stroke="none"
-                  onClick={(entry: { name?: string }) => {
-                    if (onSelectSlice && entry?.name) onSelectSlice(String(entry.name))
-                  }}
-                  label={(p: { value?: number; percent?: number }) => {
-                    const ratio = Number(p.percent ?? 0)
-                    if (ratio < 0.08) return ''
-                    return compactPieYuan(Number(p.value ?? 0))
-                  }}
-                  labelLine={false}
-                >
-                  {data.map((_, i) => (
-                    <Cell key={i} fill={palette[i % palette.length]} style={onSelectSlice ? { cursor: 'pointer' } : undefined} />
-                  ))}
-                </Pie>
-                <Tooltip contentStyle={tooltipStyle} formatter={(v) => moneyLabel(Number(v))} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-          <div className="pie-legend">
-            {data.map((item, i) => {
-              const pct = total ? Math.round((item.value / total) * 100) : 0
-              const color = palette[i % palette.length]
-              return (
-                <button type="button" className="pie-legend-item pie-legend-btn" key={item.name} onClick={() => onSelectSlice?.(item.name)}>
-                  <div className="pie-legend-row">
-                    <span className="legend-dot" style={{ background: color }} />
-                    <span className="legend-name">{item.name}</span>
-                    <span className="legend-value">{moneyLabel(item.value)} · {pct}%{onSelectSlice ? ' ›' : ''}</span>
-                  </div>
-                  <div className="pie-bar-track"><i style={{ width: `${Math.max(item.value ? 3 : 0, pct)}%`, background: color }} /></div>
-                </button>
-              )
-            })}
-          </div>
-        </>
-      ) : <div className="empty"><i className="empty-icon" aria-hidden="true">◒</i><span>{emptyText}</span></div>}
-    </section>
-  )
-}
-
-function AccountBarChart({
-  data,
-  isDark,
-  tooltipStyle,
-}: {
-  data: { name: string; 支出: number; 收入: number }[]
-  isDark: boolean
-  tooltipStyle: Record<string, unknown>
-}) {
-  if (!data.length) return <div className="empty">暂无账户数据</div>
-  const tickColor = isDark ? '#94a3b8' : '#64748b'
-  const nameColor = isDark ? '#e2e8f0' : '#0f172a'
-  const gridStroke = isDark ? 'rgba(148,163,184,.16)' : 'rgba(15,23,42,.08)'
-  return (
-    <div className="account-bar-recharts">
-      <div className="trend-wrap">
-        <ResponsiveContainer width="100%" height={230}>
-          <BarChart data={data} margin={{ top: 14, right: 10, left: -10, bottom: 4 }} barGap={6}>
-            <defs>
-              <linearGradient id="accExpGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#10b981" /><stop offset="100%" stopColor="#059669" />
-              </linearGradient>
-              <linearGradient id="accIncGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#f87171" /><stop offset="100%" stopColor="#dc2626" />
-              </linearGradient>
-            </defs>
-            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
-            <XAxis dataKey="name" interval={0} tick={{ fontSize: 12, fill: nameColor, fontWeight: 700 }} axisLine={false} tickLine={false} />
-            <YAxis tickFormatter={compactAxisYuan} tick={{ fontSize: 10, fill: tickColor }} axisLine={false} tickLine={false} width={56} />
-            <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [moneyLabel(Number(v)), String(name)]} />
-            <Bar dataKey="支出" fill="url(#accExpGrad)" radius={[6, 6, 2, 2]} maxBarSize={28} />
-            <Bar dataKey="收入" fill="url(#accIncGrad)" radius={[6, 6, 2, 2]} maxBarSize={28} />
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
-      <div className="chart-legend">
-        <span><i className="legend-square expense-square" />支出</span>
-        <span><i className="legend-square income-square" />收入</span>
-      </div>
-    </div>
-  )
-}
-
 function SettingsPage({
   categories,
   members,
+  appSettings,
   adminMode,
   setAdminMode,
   currentUser,
@@ -2708,6 +2512,7 @@ function SettingsPage({
   onLogoutUser,
   onOpenApprovals,
   onOpenBudget,
+  onSaveAppSettings,
   onSync,
   onToast,
   fontSize,
@@ -2717,6 +2522,7 @@ function SettingsPage({
 }: {
   categories: Category[]
   members: Member[]
+  appSettings: AppSettings
   adminMode: boolean
   setAdminMode: (v: boolean) => void
   currentUser: AuthMember | null
@@ -2726,6 +2532,7 @@ function SettingsPage({
   onLogoutUser: () => void
   onOpenApprovals: () => void
   onOpenBudget: (account?: string) => void
+  onSaveAppSettings: (next: AppSettings) => Promise<void>
   onSync: () => Promise<void>
   onToast: (s: string) => void
   fontSize: FontSize
@@ -2788,7 +2595,7 @@ function SettingsPage({
           <button className="primary wide" onClick={doLogin}>进入管理员模式</button>
         </section>
       )}
-      {adminMode && <AdminPanel categories={categories} members={members} onOpenBudget={onOpenBudget} onSync={onSync} onToast={onToast} />}
+      {adminMode && <AdminPanel categories={categories} members={members} appSettings={appSettings} onOpenBudget={onOpenBudget} onSaveAppSettings={onSaveAppSettings} onSync={onSync} onToast={onToast} />}
       <section className="panel settings-card">
         <div className="settings-section-head">
           <i className="settings-head-icon is-slate" aria-hidden="true">⌘</i>
@@ -2804,20 +2611,65 @@ function SettingsPage({
 function AdminPanel({
   categories,
   members,
+  appSettings,
   onOpenBudget,
+  onSaveAppSettings,
   onSync,
   onToast,
 }: {
   categories: Category[]
   members: Member[]
+  appSettings: AppSettings
   onOpenBudget: (account?: string) => void
+  onSaveAppSettings: (next: AppSettings) => Promise<void>
   onSync: () => Promise<void>
   onToast: (s: string) => void
 }) {
   const [newCat, setNewCat] = useState('')
   const [catType, setCatType] = useState<'expense_category1' | 'expense_category2' | 'income_category'>('expense_category1')
   const [newMember, setNewMember] = useState('')
+  const [splitJ, setSplitJ] = useState(() => String(appSettings.joint_split_jerry))
+  const [splitF, setSplitF] = useState(() => String(appSettings.joint_split_flora))
+  const [pfJ, setPfJ] = useState(() => centsToInputString(appSettings.pf_monthly_jerry_cents) || '0')
+  const [pfF, setPfF] = useState(() => centsToInputString(appSettings.pf_monthly_flora_cents) || '0')
+  const [savingSettings, setSavingSettings] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    setSplitJ(String(appSettings.joint_split_jerry))
+    setSplitF(String(appSettings.joint_split_flora))
+    setPfJ(centsToInputString(appSettings.pf_monthly_jerry_cents) || '0')
+    setPfF(centsToInputString(appSettings.pf_monthly_flora_cents) || '0')
+  }, [appSettings])
+
+  const submitSettings = async () => {
+    const wj = Math.round(Number(splitJ))
+    const wf = Math.round(Number(splitF))
+    const jCents = pfJ.trim() === '0' ? 0 : parseYuanToCents(pfJ)
+    const fCents = pfF.trim() === '0' ? 0 : parseYuanToCents(pfF)
+    if (!Number.isFinite(wj) || !Number.isFinite(wf) || wj < 1 || wf < 1 || wj > 100 || wf > 100) {
+      onToast('分摊比例需在 1 ~ 100 之间')
+      return
+    }
+    if (jCents === null || fCents === null) {
+      onToast('月公积金金额无效')
+      return
+    }
+    setSavingSettings(true)
+    try {
+      await onSaveAppSettings({
+        ...appSettings,
+        joint_split_jerry: wj,
+        joint_split_flora: wf,
+        pf_monthly_jerry_cents: jCents,
+        pf_monthly_flora_cents: fCents,
+      })
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
   const addCat = async () => {
     try {
       if (!newCat.trim()) return
@@ -2874,6 +2726,21 @@ function AdminPanel({
         <strong>全员预算管理</strong>
         <div className="hint">仅管理员可修改家庭总预算、分类预算与 Jerry / Flora / Jerry&Flora 各账户预算。</div>
         <button type="button" className="primary wide" onClick={() => onOpenBudget('Jerry')}>管理全员预算</button>
+      </div>
+      <div className="admin-block">
+        <strong>分摊比例与公积金默认月额</strong>
+        <div className="hint">修改分摊比例后，储蓄率、净结余与月度趋势实时按新比例重算；月公积金每月自动记入总资产。</div>
+        <div className="two-cards" style={{ margin: '6px 0' }}>
+          <label>Jerry 权重<input type="number" min="1" max="100" value={splitJ} onChange={e => setSplitJ(e.target.value)} /></label>
+          <label>Flora 权重<input type="number" min="1" max="100" value={splitF} onChange={e => setSplitF(e.target.value)} /></label>
+        </div>
+        <div className="two-cards" style={{ margin: '6px 0' }}>
+          <label>Jerry 月公积金 (元)<input type="text" inputMode="decimal" value={pfJ} onChange={e => setPfJ(e.target.value)} /></label>
+          <label>Flora 月公积金 (元)<input type="text" inputMode="decimal" value={pfF} onChange={e => setPfF(e.target.value)} /></label>
+        </div>
+        <button type="button" className="secondary wide" disabled={savingSettings} onClick={() => void submitSettings()}>
+          {savingSettings ? '保存中…' : '保存比例与公积金设置'}
+        </button>
       </div>
       <div className="admin-block">
         <strong>数据导入导出</strong>

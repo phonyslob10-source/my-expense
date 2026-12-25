@@ -69,6 +69,32 @@ class MonthNoteIn(BaseModel):
     note: str = ""
 
 
+class AppSettingsIn(BaseModel):
+    joint_split_jerry: int = 5
+    joint_split_flora: int = 4
+    pf_monthly_jerry_cents: int = 192000
+    pf_monthly_flora_cents: int = 432000
+    pf_start_month_jerry: str = "2026-07"
+    pf_start_month_flora: str = "2026-08"
+    pf_auto_enabled: bool = True
+
+
+class AssetEntryIn(BaseModel):
+    member: str
+    kind: str = "asset"
+    name: str
+    month: Optional[str] = None
+    amount_cents: int
+    include_in_savings: bool = False
+
+
+class AssetEntryPatch(BaseModel):
+    member: Optional[str] = None
+    name: Optional[str] = None
+    amount_cents: Optional[int] = None
+    include_in_savings: Optional[bool] = None
+
+
 class SyncRequest(BaseModel):
     device_id: str
     changes: list[TransactionIn] = []
@@ -677,6 +703,84 @@ async def delete_transaction(
     return row_tx(saved or existing)
 
 
+def current_cn_month() -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m")
+
+
+def iter_months(start_ym: str, end_ym: str, max_count: int = 120) -> list[str]:
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", start_ym) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", end_ym):
+        return []
+    sy, sm = int(start_ym[:4]), int(start_ym[5:7])
+    ey, em = int(end_ym[:4]), int(end_ym[5:7])
+    out: list[str] = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em) and len(out) < max_count:
+        out.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
+def row_asset(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "member": row["member"],
+        "kind": row["kind"],
+        "name": row["name"],
+        "month": row.get("month"),
+        "amount_cents": int(row["amount_cents"]),
+        "include_in_savings": bool(row["include_in_savings"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+async def get_app_settings_dict(db: Any) -> dict[str, Any]:
+    rows = await raw_rows(db, "SELECT key, value FROM app_meta")
+    meta = {str(r["key"]): str(r["value"]) for r in rows}
+
+    def as_int(key: str, default: int, min_val: int = 0) -> int:
+        try:
+            v = int(meta.get(key, default))
+            return v if v >= min_val else default
+        except (TypeError, ValueError):
+            return default
+
+    sj = meta.get("pf_start_month_jerry", "2026-07")
+    sf = meta.get("pf_start_month_flora", "2026-08")
+    return {
+        "joint_split_jerry": as_int("joint_split_jerry", 5, 1),
+        "joint_split_flora": as_int("joint_split_flora", 4, 1),
+        "pf_monthly_jerry_cents": as_int("pf_monthly_jerry_cents", 192000, 0),
+        "pf_monthly_flora_cents": as_int("pf_monthly_flora_cents", 432000, 0),
+        "pf_start_month_jerry": sj if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", sj) else "2026-07",
+        "pf_start_month_flora": sf if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", sf) else "2026-08",
+        "pf_auto_enabled": meta.get("pf_auto_enabled", "1") != "0",
+    }
+
+
+async def ensure_provident_fund_accruals(db: Any, settings: dict[str, Any]) -> None:
+    if not settings.get("pf_auto_enabled"):
+        return
+    end_ym = current_cn_month()
+    now = utc_now()
+    for member, start_key, rate_key in (
+        ("Jerry", "pf_start_month_jerry", "pf_monthly_jerry_cents"),
+        ("Flora", "pf_start_month_flora", "pf_monthly_flora_cents"),
+    ):
+        rate = int(settings[rate_key])
+        if rate <= 0:
+            continue
+        for ym in iter_months(str(settings[start_key]), end_ym):
+            aid = f"pf-{member.lower()}-{ym}"
+            await run_sql(
+                db,
+                "INSERT OR IGNORE INTO asset_entries(id, member, kind, name, month, amount_cents, include_in_savings, updated_at) VALUES (?, ?, 'provident_fund', '公积金', ?, ?, 1, ?)",
+                (aid, member, ym, rate, now),
+            )
+
+
 @app.get("/api/summary")
 async def summary(
     request: Request,
@@ -691,6 +795,11 @@ async def summary(
         s, e = start, end
     elif period == "day":
         s = e = date_value
+    elif period == "prevMonth":
+        first_cur = datetime.strptime(f"{date_value[:7]}-01", "%Y-%m-%d").date()
+        prev_end = first_cur - timedelta(days=1)
+        s = prev_end.replace(day=1).isoformat()
+        e = prev_end.isoformat()
     elif period == "week":
         d = datetime.strptime(date_value, "%Y-%m-%d").date()
         s = (d - timedelta(days=d.weekday())).isoformat()
@@ -734,10 +843,31 @@ async def summary(
         bucket = row["date"] if period in ("day", "custom", "week") else str(row["date"])[:7]
         trend.setdefault(bucket, {"expense": 0, "income": 0})[typ] += amount
 
+    settings = await get_app_settings_dict(db_of(request))
+    wj = int(settings["joint_split_jerry"])
+    wf = int(settings["joint_split_flora"])
+    wtot = wj + wf
+    joint_exp = sum(v.get("expense", 0) for k, v in by_member.items() if k.replace(" ", "") == "Jerry&Flora")
+    j_share = round(joint_exp * wj / wtot) if wtot > 0 else 0
+    f_share = joint_exp - j_share
+    attributed: dict[str, dict[str, Any]] = {}
+    for mname, share in (("Jerry", j_share), ("Flora", f_share)):
+        m_inc = by_member.get(mname, {}).get("income", 0)
+        m_exp = by_member.get(mname, {}).get("expense", 0) + share
+        m_net = m_inc - m_exp
+        attributed[mname] = {
+            "income": m_inc,
+            "expense": m_exp,
+            "joint_share_expense": share,
+            "net": m_net,
+            "savings_rate_pct": round(m_net / m_inc * 100, 1) if m_inc > 0 else None,
+        }
     return {
         "range": {"start": s, "end": e},
         "totals": totals,
         "net": totals["income"] - totals["expense"],
+        "joint_split": {"Jerry": wj, "Flora": wf},
+        "attributed_by_member": attributed,
         "by_category1": by_category1,
         "by_category2": by_category2,
         "by_income_category": by_income_category,
@@ -912,6 +1042,138 @@ async def save_month_note(
     if not saved:
         raise HTTPException(500, "保存月度备注失败")
     return {"month": saved["month"], "note": saved["note"], "updated_at": saved["updated_at"]}
+
+
+@app.get("/api/app-settings", response_model=dict)
+async def get_app_settings(request: Request):
+    return await get_app_settings_dict(db_of(request))
+
+
+@app.put("/api/app-settings", response_model=dict)
+async def update_app_settings(
+    request: Request,
+    body: AppSettingsIn,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
+    if body.joint_split_jerry < 1 or body.joint_split_flora < 1 or body.joint_split_jerry > 100 or body.joint_split_flora > 100:
+        raise HTTPException(400, "分摊权重需在 1 到 100 之间")
+    if body.pf_monthly_jerry_cents < 0 or body.pf_monthly_flora_cents < 0:
+        raise HTTPException(400, "月公积金不能为负数")
+    for ym in (body.pf_start_month_jerry, body.pf_start_month_flora):
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", ym):
+            raise HTTPException(400, "起始月份格式应为 YYYY-MM")
+    db = db_of(request)
+    pairs = {
+        "joint_split_jerry": str(int(body.joint_split_jerry)),
+        "joint_split_flora": str(int(body.joint_split_flora)),
+        "pf_monthly_jerry_cents": str(int(body.pf_monthly_jerry_cents)),
+        "pf_monthly_flora_cents": str(int(body.pf_monthly_flora_cents)),
+        "pf_start_month_jerry": body.pf_start_month_jerry,
+        "pf_start_month_flora": body.pf_start_month_flora,
+        "pf_auto_enabled": "1" if body.pf_auto_enabled else "0",
+    }
+    for k, v in pairs.items():
+        await run_sql(
+            db,
+            "INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (k, v),
+        )
+    settings = await get_app_settings_dict(db)
+    await ensure_provident_fund_accruals(db, settings)
+    return settings
+
+
+@app.get("/api/assets", response_model=dict)
+async def list_assets(request: Request):
+    db = db_of(request)
+    settings = await get_app_settings_dict(db)
+    await ensure_provident_fund_accruals(db, settings)
+    rows = await raw_rows(
+        db,
+        "SELECT * FROM asset_entries ORDER BY CASE WHEN kind='provident_fund' THEN 0 ELSE 1 END, COALESCE(month, '') DESC, member ASC, name ASC",
+    )
+    return {"settings": settings, "entries": [row_asset(r) for r in rows]}
+
+
+@app.post("/api/assets", response_model=dict)
+async def create_asset(
+    request: Request,
+    body: AssetEntryIn,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
+    if body.kind not in ("asset", "liability"):
+        raise HTTPException(400, "手动新增仅支持资产(asset)或负债(liability)")
+    name = (body.name or "").strip()
+    if not name or len(name) > 60:
+        raise HTTPException(400, "资产名称不能为空且不超过 60 字")
+    member = (body.member or "").strip()
+    if member not in ("Jerry", "Flora", "Jerry&Flora"):
+        raise HTTPException(400, "无效的归属账户")
+    amt = int(body.amount_cents)
+    if body.kind == "liability" and amt > 0:
+        amt = -amt
+    aid = f"asset-{uuid.uuid4().hex}"
+    now = utc_now()
+    month = body.month if (body.month and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", body.month)) else None
+    db = db_of(request)
+    await run_sql(
+        db,
+        "INSERT INTO asset_entries(id, member, kind, name, month, amount_cents, include_in_savings, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (aid, member, body.kind, name, month, amt, 1 if body.include_in_savings else 0, now),
+    )
+    saved = await first_row(db, "SELECT * FROM asset_entries WHERE id = ? LIMIT 1", (aid,))
+    return row_asset(saved)
+
+
+@app.put("/api/assets/{entry_id}", response_model=dict)
+async def update_asset(
+    entry_id: str,
+    request: Request,
+    body: AssetEntryPatch,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
+    db = db_of(request)
+    existing = await first_row(db, "SELECT * FROM asset_entries WHERE id = ? LIMIT 1", (entry_id,))
+    if not existing:
+        raise HTTPException(404, "资产记录不存在")
+    name = existing["name"] if body.name is None else body.name.strip()
+    if not name or len(name) > 60:
+        raise HTTPException(400, "资产名称无效")
+    member = existing["member"] if body.member is None else body.member.strip()
+    if member not in ("Jerry", "Flora", "Jerry&Flora"):
+        raise HTTPException(400, "无效的归属账户")
+    amt = int(existing["amount_cents"]) if body.amount_cents is None else int(body.amount_cents)
+    if existing["kind"] == "liability" and amt > 0:
+        amt = -amt
+    inc = int(existing["include_in_savings"]) if body.include_in_savings is None else (1 if body.include_in_savings else 0)
+    now = utc_now()
+    await run_sql(
+        db,
+        "UPDATE asset_entries SET member=?, name=?, amount_cents=?, include_in_savings=?, updated_at=? WHERE id=?",
+        (member, name, amt, inc, now, entry_id),
+    )
+    saved = await first_row(db, "SELECT * FROM asset_entries WHERE id = ? LIMIT 1", (entry_id,))
+    return row_asset(saved)
+
+
+@app.delete("/api/assets/{entry_id}", response_model=dict)
+async def delete_asset(
+    entry_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
+    db = db_of(request)
+    existing = await first_row(db, "SELECT * FROM asset_entries WHERE id = ? LIMIT 1", (entry_id,))
+    if not existing:
+        raise HTTPException(404, "资产记录不存在")
+    if existing["kind"] == "provident_fund":
+        raise HTTPException(400, "公积金月度记录不支持删除，如需忽略请将金额改为 0")
+    await run_sql(db, "DELETE FROM asset_entries WHERE id = ?", (entry_id,))
+    return {"ok": True}
 
 
 @app.get("/api/approvals", response_model=list[dict])
