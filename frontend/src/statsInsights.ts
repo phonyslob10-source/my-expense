@@ -59,9 +59,14 @@ export function computePeriodInsights(
   allTransactions: Transaction[],
   start: string,
   end: string,
-  todayStr: string
+  todayStr: string,
+  memberFilter = 'ALL'
 ): PeriodInsights {
-  const active = allTransactions.filter(t => !t.is_deleted)
+  const active = allTransactions.filter(t =>
+    !t.is_deleted &&
+    t.type !== 'transfer' &&
+    (memberFilter === 'ALL' || t.member === memberFilter)
+  )
   const currTx = active.filter(t => t.date >= start && t.date <= end)
   const prev = previousPeriodRange(start, end)
   const prevTx = active.filter(t => t.date >= prev.start && t.date <= prev.end)
@@ -114,9 +119,14 @@ export interface MonthlyTrendPoint {
 export function computeMonthlyTrend(
   allTransactions: Transaction[],
   endDateStr: string,
-  monthsCount = 6
+  monthsCount = 6,
+  memberFilter = 'ALL'
 ): { points: MonthlyTrendPoint[]; avgExpense: number } {
-  const active = allTransactions.filter(t => !t.is_deleted)
+  const active = allTransactions.filter(t =>
+    !t.is_deleted &&
+    t.type !== 'transfer' &&
+    (memberFilter === 'ALL' || t.member === memberFilter)
+  )
   const e = toUtcDate(endDateStr)
   const months: string[] = []
   for (let i = monthsCount - 1; i >= 0; i--) {
@@ -132,7 +142,7 @@ export function computeMonthlyTrend(
     const bucket = buckets.get(m)
     if (!bucket) continue
     if (tx.type === 'expense') bucket.expense += tx.amount_cents
-    else bucket.income += tx.amount_cents
+    else if (tx.type === 'income') bucket.income += tx.amount_cents
   }
 
   const points: MonthlyTrendPoint[] = months.map(m => {
@@ -169,7 +179,11 @@ export function computeCumulativeBalanceSeries(
   monthsCount = 6
 ): BalanceCurvePoint[] {
   const active = allTransactions
-    .filter(t => !t.is_deleted && (memberFilter === 'ALL' || t.member === memberFilter))
+    .filter(t => !t.is_deleted)
+    .filter(t => {
+      if (memberFilter === 'ALL') return t.type !== 'transfer'
+      return t.member === memberFilter || t.to_member === memberFilter
+    })
     .sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at))
 
   const e = toUtcDate(endDateStr)
@@ -185,7 +199,14 @@ export function computeCumulativeBalanceSeries(
   for (const m of months) {
     while (idx < active.length && active[idx].date.slice(0, 7) <= m) {
       const tx = active[idx]
-      runningCents += tx.type === 'income' ? tx.amount_cents : -tx.amount_cents
+      if (tx.type === 'transfer') {
+        if (memberFilter !== 'ALL') {
+          if (tx.member === memberFilter) runningCents -= tx.amount_cents
+          if (tx.to_member === memberFilter) runningCents += tx.amount_cents
+        }
+      } else {
+        runningCents += tx.type === 'income' ? tx.amount_cents : -tx.amount_cents
+      }
       idx++
     }
     points.push({
