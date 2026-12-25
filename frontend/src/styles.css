@@ -1900,7 +1900,7 @@ select::-ms-expand{display:none}
 .asset-switch-label input{width:auto;margin:0;accent-color:#007aff}
 .asset-savings-list{display:grid;gap:10px;margin-top:10px}
 .asset-savings-item{display:grid;gap:5px}
-.asset-savings-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:max(11.5px,calc(12px * var(--font-scale)));font-variant-numeric:tabular-nums}
+.asset-savings-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;font-size:max(11.5px,calc(12px * var(--font-scale)));font-variant-numeric:tabular-nums}
 .asset-savings-top>span:first-child{display:inline-flex;align-items:center;gap:6px;font-weight:600}
 .asset-savings-num strong{font-weight:800;color:var(--ink)}
 .asset-savings-num em{font-style:normal;font-weight:700;margin-left:5px}

@@ -4,12 +4,9 @@ import { yuan } from '../utils'
 export function JointCockpitCard({ metrics }: { metrics: JointCockpitMetrics }) {
   const isLow = metrics.balanceCents < 300000 || (metrics.allRunwayMonths !== null && metrics.allRunwayMonths < 1)
   return (
-    <section className="panel chart joint-cockpit" aria-label="小荷包驾驶舱">
+    <section className="panel chart joint-cockpit" aria-label="小荷包余额">
       <div className="chart-head">
-        <div>
-          <div className="panel-title">Jerry&amp;Flora · 小荷包驾驶舱</div>
-          <small className="pc-subtitle">双口径续航（避免季付房租误报）</small>
-        </div>
+        <div className="panel-title">小荷包余额</div>
         <span className={`budget-pill ${isLow ? 'is-warn' : 'is-ok'}`}>
           {isLow ? '余额偏低' : '余额充足'}
         </span>
@@ -17,7 +14,6 @@ export function JointCockpitCard({ metrics }: { metrics: JointCockpitMetrics }) 
 
       <div className="jc-hero">
         <div>
-          <small>当前小荷包余额</small>
           <strong className={metrics.balanceCents < 0 ? 'expense' : ''}>{yuan(metrics.balanceCents)}</strong>
         </div>
         <div className="jc-hero-meta">
@@ -28,18 +24,18 @@ export function JointCockpitCard({ metrics }: { metrics: JointCockpitMetrics }) 
 
       <div className="jc-runway-grid">
         <div className="jc-runway-tile">
-          <small>含房租（近 {metrics.monthsCounted} 月均）</small>
+          <small>含房租可用</small>
           <strong className={metrics.allRunwayMonths !== null && metrics.allRunwayMonths < 1 ? 'jc-warn' : 'jc-ok'}>
             {metrics.allRunwayMonths === null ? '—' : `${metrics.allRunwayMonths.toFixed(1)} 个月`}
           </strong>
-          <span>月均 {yuan(metrics.allMonthlyAvgCents)}</span>
+          <span>近 {metrics.monthsCounted} 月均 {yuan(metrics.allMonthlyAvgCents)}</span>
         </div>
         <div className="jc-runway-tile">
-          <small>仅日常（不含房租）</small>
+          <small>仅日常可用（不含房租）</small>
           <strong className={metrics.dailyRunwayMonths !== null && metrics.dailyRunwayMonths < 1 ? 'jc-warn' : 'jc-ok'}>
             {metrics.dailyRunwayMonths === null ? '—' : `${metrics.dailyRunwayMonths.toFixed(1)} 个月`}
           </strong>
-          <span>月均 {yuan(metrics.dailyMonthlyAvgCents)}</span>
+          <span>近 {metrics.monthsCounted} 月均 {yuan(metrics.dailyMonthlyAvgCents)}</span>
         </div>
       </div>
     </section>
