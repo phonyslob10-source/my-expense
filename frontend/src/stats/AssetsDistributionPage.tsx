@@ -33,6 +33,7 @@ export function AssetsDistributionPage({
   onToast: (msg: string) => void
 }) {
   const [includeAssetsInSavings, setIncludeAssetsInSavings] = useState(true)
+  const [savingsScope, setSavingsScope] = useState<'year' | 'range'>('year')
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [editAmount, setEditAmount] = useState('')
   const [editSaving, setEditSaving] = useState(false)
@@ -56,8 +57,11 @@ export function AssetsDistributionPage({
   const splitLabel = formatSplitRatio(weights)
 
   const cashMap = useMemo(() => accountBalancesMap(transactions), [transactions])
-  const startYm = start.slice(0, 7)
-  const endYm = end.slice(0, 7)
+  const curYear = todayStr.slice(0, 4)
+  const effStart = savingsScope === 'year' ? `${curYear}-01-01` : start
+  const effEnd = savingsScope === 'year' ? `${curYear}-12-31` : end
+  const startYm = effStart.slice(0, 7)
+  const endYm = effEnd.slice(0, 7)
 
   const summary = useMemo(() => {
     const accounts = ['Jerry', 'Flora', 'Jerry&Flora'] as const
@@ -85,21 +89,21 @@ export function AssetsDistributionPage({
         .reduce((s, e) => s + e.amount_cents, 0)
 
     const buildRow = (label: 'Jerry' | 'Flora' | 'ALL', display: string, tone: string) => {
-      const ins = computePeriodInsights(transactions, start, end, todayStr, label, weights)
+      const ins = computePeriodInsights(transactions, effStart, effEnd, todayStr, label, weights)
       const baseNet = label === 'ALL' ? ins.net : ins.savingsAttributedNet
       const extra = extraInRange(label)
       const baseRate = ins.income > 0 ? Math.round((baseNet / ins.income) * 1000) / 10 : null
       const adjInc = ins.income + extra
       const adjNet = baseNet + extra
       const adjRate = adjInc > 0 ? Math.round((adjNet / adjInc) * 1000) / 10 : null
-      return { label, display, tone, baseNet, adjNet, extra, baseRate, adjRate }
+      return { label, display, tone, baseNet, adjNet, extra, baseRate, adjRate, income: ins.income }
     }
     return [
       buildRow('Jerry', 'Jerry', 'jerry'),
       buildRow('Flora', 'Flora', 'flora'),
       buildRow('ALL', '全部账户', 'cash'),
     ]
-  }, [assets, transactions, start, end, startYm, endYm, todayStr, weights])
+  }, [assets, transactions, effStart, effEnd, startYm, endYm, todayStr, weights])
 
   const pfEntries = useMemo(
     () => assets.filter(e => e.kind === 'provident_fund').sort((a, b) => (b.month || '').localeCompare(a.month || '') || a.member.localeCompare(b.member)),
@@ -230,7 +234,7 @@ export function AssetsDistributionPage({
         <div className="chart-head">
           <div>
             <div className="panel-title">储蓄率对照</div>
-            <small className="pc-subtitle">{startYm} ~ {endYm}（按 {splitLabel} 分摊共同支出）</small>
+            <small className="pc-subtitle">{savingsScope === 'year' ? `${curYear}年累计` : `${startYm} ~ ${endYm}`}（按 {splitLabel} 分摊共同支出）</small>
           </div>
           <label className="asset-switch-label">
             <input
@@ -241,20 +245,31 @@ export function AssetsDistributionPage({
             含公积金
           </label>
         </div>
+        <div className="mini-toggle" style={{ marginTop: 10, width: 'fit-content' }} role="group" aria-label="储蓄率对照周期">
+          <button type="button" className={savingsScope === 'year' ? 'selected' : ''} onClick={() => setSavingsScope('year')}>今年累计</button>
+          <button type="button" className={savingsScope === 'range' ? 'selected' : ''} onClick={() => setSavingsScope('range')}>跟随日期</button>
+        </div>
         <div className="asset-savings-list">
           {savingsComparison.map(row => {
             const rate = includeAssetsInSavings ? row.adjRate : row.baseRate
             const net = includeAssetsInSavings ? row.adjNet : row.baseNet
-            const barW = rate === null ? 0 : Math.max(0, Math.min(100, rate))
-            const diff = includeAssetsInSavings && row.baseRate !== null && row.adjRate !== null
-              ? Math.round((row.adjRate - row.baseRate) * 10) / 10
-              : null
+            const abnormalRate = rate !== null && (rate < -100 || rate > 100)
+            const barW = rate === null || abnormalRate ? 0 : Math.max(0, Math.min(100, rate))
+            const diff =
+              includeAssetsInSavings &&
+              row.baseRate !== null &&
+              row.adjRate !== null &&
+              row.baseRate >= -100 &&
+              row.adjRate >= -100 &&
+              Math.abs(row.adjRate - row.baseRate) <= 100
+                ? Math.round((row.adjRate - row.baseRate) * 10) / 10
+                : null
             return (
               <div className="asset-savings-item" key={row.label}>
                 <div className="asset-savings-top">
                   <span><i className={`pc-dot is-${row.tone}`} />{row.display}</span>
                   <span className="asset-savings-num">
-                    净储蓄 {yuan(net)} · <strong>{rate === null ? '—' : `${rate.toFixed(1)}%`}</strong>
+                    净储蓄 {yuan(net)} · <strong>{rate === null ? '—' : abnormalRate ? '收支未齐' : `${rate.toFixed(1)}%`}</strong>
                     {diff !== null && diff !== 0 && (
                       <em className={diff > 0 ? 'is-up' : 'is-down'}>{diff > 0 ? `+${diff.toFixed(1)}%` : `${diff.toFixed(1)}%`}</em>
                     )}
