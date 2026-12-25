@@ -105,6 +105,7 @@ test('homepage shows Jerry&Flora on a separate full-width row with independent f
   assert.deepEqual(Array.from(accountSelect.querySelectorAll('option')).map(o => o.textContent), ['Jerry', 'Flora', 'Jerry&Flora'])
 
   fireEvent.click(screen.getByRole('button', { name: /账单/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^筛选/ }))
   const billMemberSelect = screen.getByRole('combobox', { name: '账户筛选' })
   assert.deepEqual(Array.from(billMemberSelect.querySelectorAll('option')).map(o => o.textContent), ['全部账户', 'Jerry', 'Flora', 'Jerry&Flora'])
 })

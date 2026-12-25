@@ -233,15 +233,6 @@ export function DateWheelPicker({
 
   return (
     <div className={`date-wheel-field${className ? ` ${className}` : ''}`}>
-      {/* Visually hidden native proxy keeps statsEnhance.ts quick-range buttons working without modifying it. */}
-      <input
-        type="date"
-        className="date-native-proxy"
-        value={displayValue}
-        tabIndex={-1}
-        aria-hidden="true"
-        onChange={e => onChange(e.target.value)}
-      />
       <button
         type="button"
         className="date-trigger"

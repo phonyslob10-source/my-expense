@@ -38,19 +38,13 @@ test('DateWheelPicker opens wheel sheet, clamps day when switching to Feb, and c
   assert.equal(screen.queryByRole('dialog'), null)
 })
 
-test('hidden native date proxy remains wired for statsEnhance quick-range buttons', () => {
-  let picked = ''
+test('DateWheelPicker no longer renders a hidden native proxy input', () => {
   const { container } = render(React.createElement(DateWheelPicker, {
     value: '2026-12-01',
     title: '选择开始日期',
     ariaLabel: '开始日期',
-    onChange: v => { picked = v },
+    onChange: () => {},
   }))
-
-  const proxy = container.querySelector('input[type="date"]')
-  assert.ok(proxy)
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
-  setter.call(proxy, '2026-12-24')
-  proxy.dispatchEvent(new Event('change', { bubbles: true }))
-  assert.equal(picked, '2026-12-24')
+  assert.equal(container.querySelector('input[type="date"]'), null)
+  assert.ok(screen.getByRole('button', { name: '开始日期' }))
 })

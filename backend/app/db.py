@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     project TEXT NOT NULL,
     date TEXT NOT NULL,
     member TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('expense','income')),
+    to_member TEXT,
+    type TEXT NOT NULL CHECK(type IN ('expense','income','transfer')),
     category1 TEXT,
     category2 TEXT,
     amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
@@ -38,6 +39,33 @@ CREATE TABLE IF NOT EXISTS members (
     is_active INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS budgets (
+    id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL CHECK(scope_type IN ('total','category1','member')),
+    scope_key TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
+    updated_at TEXT NOT NULL,
+    UNIQUE(scope_type, scope_key)
+);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+  id TEXT PRIMARY KEY,
+  action TEXT NOT NULL CHECK(action IN ('create','update','delete')),
+  target_tx_id TEXT NOT NULL,
+  payload_json TEXT,
+  before_json TEXT,
+  requested_by TEXT NOT NULL,
+  approver TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','cancelled')),
+  reason TEXT,
+  decision_note TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  decided_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_approver ON approval_requests(approver, status);
+CREATE INDEX IF NOT EXISTS idx_approvals_requester ON approval_requests(requested_by, status);
 CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
 """
 

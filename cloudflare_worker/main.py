@@ -30,6 +30,7 @@ class TransactionIn(BaseModel):
     project: str = Field(min_length=1, max_length=200)
     date: str
     member: str = Field(min_length=1, max_length=100)
+    to_member: Optional[str] = Field(default=None, max_length=100)
     type: str = "expense"
     category1: Optional[str] = None
     category2: Optional[str] = None
@@ -56,13 +57,37 @@ class MemberIn(BaseModel):
     is_active: bool = True
 
 
+class BudgetIn(BaseModel):
+    id: Optional[str] = None
+    scope_type: str
+    scope_key: str = Field(min_length=1, max_length=100)
+    amount_cents: int = Field(ge=0)
+    updated_at: Optional[str] = None
+
+
 class SyncRequest(BaseModel):
     device_id: str
     changes: list[TransactionIn] = []
+    budget_changes: list[BudgetIn] = []
 
 
 class AdminLogin(BaseModel):
     password: str
+
+
+class UserLogin(BaseModel):
+    member: str
+    password: str
+
+
+class ApprovalDecision(BaseModel):
+    note: Optional[str] = None
+
+
+class BatchApprovalDecision(BaseModel):
+    ids: list[str]
+    decision: str
+    note: Optional[str] = None
 
 
 def env_of(request: Request) -> Any:
@@ -112,6 +137,7 @@ def row_tx(row: dict[str, Any]) -> dict[str, Any]:
         "project": row["project"],
         "date": row["date"],
         "member": row["member"],
+        "to_member": row.get("to_member"),
         "type": row["type"],
         "category1": row.get("category1"),
         "category2": row.get("category2"),
@@ -143,6 +169,193 @@ def row_member(row: dict[str, Any]) -> dict[str, Any]:
         "is_active": bool(row["is_active"]),
         "updated_at": row["updated_at"],
     }
+
+
+def row_budget(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "scope_type": row["scope_type"],
+        "scope_key": row["scope_key"],
+        "amount_cents": int(row["amount_cents"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def row_approval(row: dict[str, Any]) -> dict[str, Any]:
+    payload = None
+    before = None
+    if row.get("payload_json"):
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            payload = None
+    if row.get("before_json"):
+        try:
+            before = json.loads(row["before_json"])
+        except Exception:
+            before = None
+    return {
+        "id": row["id"],
+        "action": row["action"],
+        "target_tx_id": row["target_tx_id"],
+        "payload": payload,
+        "before": before,
+        "requested_by": row["requested_by"],
+        "approver": row["approver"],
+        "status": row["status"],
+        "reason": row.get("reason"),
+        "decision_note": row.get("decision_note"),
+        "created_at": row["created_at"],
+        "decided_at": row.get("decided_at"),
+        "decided_by": row.get("decided_by"),
+    }
+
+
+def is_joint_member(name: Optional[str]) -> bool:
+    if not name:
+        return False
+    norm = name.replace(" ", "").lower()
+    return norm in ("jerry&flora", "flora&jerry")
+
+
+def tx_involves_joint(member: Optional[str], to_member: Optional[str]) -> bool:
+    return is_joint_member(member) or is_joint_member(to_member)
+
+
+def partner_of(member: str) -> str:
+    return "Flora" if member == "Jerry" else "Jerry"
+
+
+def configured_user_passwords(request: Request) -> dict[str, str]:
+    pw_map: dict[str, str] = {}
+    jerry_pw = setting(request, "JERRY_PASSWORD")
+    flora_pw = setting(request, "FLORA_PASSWORD")
+    if jerry_pw:
+        pw_map["Jerry"] = jerry_pw
+    if flora_pw:
+        pw_map["Flora"] = flora_pw
+    return pw_map
+
+
+def user_auth_enabled(request: Request) -> bool:
+    return bool(configured_user_passwords(request))
+
+
+def user_token_secret(request: Request) -> str:
+    secret = setting(request, "USER_TOKEN_SECRET") or setting(request, "ADMIN_TOKEN_SECRET")
+    if not secret:
+        raise HTTPException(503, "身份 Token 密钥尚未配置")
+    return secret
+
+
+def make_user_token(request: Request, member: str) -> str:
+    now = int(time.time())
+    body_b64 = base64.urlsafe_b64encode(json.dumps({"m": member, "t": now}).encode()).decode().rstrip("=")
+    sig = hmac.new(user_token_secret(request).encode(), body_b64.encode(), hashlib.sha256).digest()
+    return f"{body_b64}.{base64.urlsafe_b64encode(sig).decode().rstrip('=')}"
+
+
+def verify_user_token(request: Request, token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        body_b64, signature = token.strip().split(".", 1)
+        expected = hmac.new(user_token_secret(request).encode(), body_b64.encode(), hashlib.sha256).digest()
+        actual = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+        if not hmac.compare_digest(actual, expected):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(body_b64 + "=" * (-len(body_b64) % 4)).decode())
+        member = str(data.get("m", ""))
+        ts = int(data.get("t", 0))
+    except Exception:
+        return None
+    if member not in ("Jerry", "Flora"):
+        return None
+    if ts < int(time.time()) - TOKEN_TTL_SECONDS or ts > int(time.time()) + 60:
+        return None
+    return member
+
+
+def is_admin_authorized(request: Request, authorization: Optional[str] = None) -> bool:
+    try:
+        verify_admin(request, authorization)
+        return True
+    except HTTPException:
+        return False
+
+
+def build_proposed_tx_dict(payload: TransactionIn, fallback_device: str, existing: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    typ = payload.type or (existing["type"] if existing else "expense")
+    if typ not in ("expense", "income", "transfer"):
+        raise HTTPException(400, "无效的交易类型")
+    to_member = payload.to_member.strip() if payload.to_member else None
+    cat1 = payload.category1
+    cat2 = payload.category2
+    if typ == "transfer":
+        if not to_member or to_member == payload.member:
+            raise HTTPException(400, "转账必须选择不同的转入账户")
+        cat1 = None
+        cat2 = None
+    else:
+        to_member = None
+    now = utc_now()
+    return {
+        "id": payload.id or (existing["id"] if existing else str(uuid.uuid4())),
+        "project": payload.project.strip(),
+        "date": payload.date,
+        "member": payload.member.strip(),
+        "to_member": to_member,
+        "type": typ,
+        "category1": cat1,
+        "category2": cat2,
+        "amount_cents": int(payload.amount_cents),
+        "note": payload.note,
+        "created_at": payload.created_at or (existing["created_at"] if existing else now),
+        "updated_at": payload.updated_at or now,
+        "device_id": payload.device_id or (existing["device_id"] if existing else fallback_device),
+        "is_deleted": bool(payload.is_deleted),
+    }
+
+
+async def queue_approval_request(
+    db: Any,
+    action: str,
+    target_tx_id: str,
+    payload_dict: Optional[dict[str, Any]],
+    before_dict: Optional[dict[str, Any]],
+    requested_by: str,
+    reason: Optional[str] = None,
+) -> dict[str, Any]:
+    approver = partner_of(requested_by)
+    now = utc_now()
+    existing_pending = await first_row(
+        db,
+        "SELECT * FROM approval_requests WHERE target_tx_id = ? AND requested_by = ? AND status = 'pending' LIMIT 1",
+        (target_tx_id, requested_by),
+    )
+    payload_json = json.dumps(payload_dict, ensure_ascii=False) if payload_dict is not None else None
+    before_json = json.dumps(before_dict, ensure_ascii=False) if before_dict is not None else None
+    if existing_pending:
+        await run_sql(
+            db,
+            """UPDATE approval_requests
+               SET action = ?, payload_json = ?, before_json = ?, reason = ?, created_at = ?
+               WHERE id = ?""",
+            (action, payload_json, before_json, reason, now, existing_pending["id"]),
+        )
+        saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (existing_pending["id"],))
+        return row_approval(saved or existing_pending)
+    aid = str(uuid.uuid4())
+    await run_sql(
+        db,
+        """INSERT INTO approval_requests(
+             id, action, target_tx_id, payload_json, before_json, requested_by, approver,
+             status, reason, decision_note, created_at, decided_at, decided_by
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (aid, action, target_tx_id, payload_json, before_json, requested_by, approver, "pending", reason, None, now, None, None),
+    )
+    saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    return row_approval(saved)
 
 
 def utc_now() -> str:
@@ -189,7 +402,58 @@ def verify_admin(request: Request, authorization: Optional[str] = None) -> str:
     return token
 
 
+async def upsert_budget(db: Any, payload: BudgetIn) -> dict[str, Any]:
+    if payload.scope_type not in ("total", "category1", "member"):
+        raise HTTPException(400, "无效的预算范围")
+    scope_key = "ALL" if payload.scope_type == "total" else payload.scope_key.strip()
+    if not scope_key:
+        raise HTTPException(400, "预算对象不能为空")
+    incoming = payload.updated_at or utc_now()
+    existing = await first_row(
+        db,
+        "SELECT * FROM budgets WHERE scope_type = ? AND scope_key = ? LIMIT 1",
+        (payload.scope_type, scope_key),
+    )
+    if existing and str(existing["updated_at"]) > incoming:
+        return row_budget(existing)
+    bid = payload.id or (existing["id"] if existing else f"budget-{payload.scope_type}-{scope_key}")
+    await run_sql(
+        db,
+        """
+        INSERT INTO budgets(id, scope_type, scope_key, amount_cents, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(scope_type, scope_key) DO UPDATE SET
+            amount_cents=excluded.amount_cents,
+            updated_at=excluded.updated_at
+        """,
+        (bid, payload.scope_type, scope_key, int(payload.amount_cents), incoming),
+    )
+    saved = await first_row(
+        db,
+        "SELECT * FROM budgets WHERE scope_type = ? AND scope_key = ? LIMIT 1",
+        (payload.scope_type, scope_key),
+    )
+    if not saved:
+        raise HTTPException(500, "保存预算失败")
+    return row_budget(saved)
+
+
 async def upsert_transaction(db: Any, payload: TransactionIn, fallback_device: str) -> dict[str, Any]:
+    if payload.type not in ("expense", "income", "transfer"):
+        raise HTTPException(400, "无效的交易类型")
+    to_member = (payload.to_member or "").strip() or None
+    cat1 = payload.category1
+    cat2 = payload.category2
+    if payload.type == "transfer":
+        if not to_member:
+            raise HTTPException(400, "转账必须选择转入账户")
+        if to_member == payload.member:
+            raise HTTPException(400, "转出和转入账户不能相同")
+        cat1 = None
+        cat2 = None
+    else:
+        to_member = None
+
     txid = payload.id or str(uuid.uuid4())
     incoming = payload.updated_at or utc_now()
     existing = await first_row(db, "SELECT * FROM transactions WHERE id = ? LIMIT 1", (txid,))
@@ -202,14 +466,15 @@ async def upsert_transaction(db: Any, payload: TransactionIn, fallback_device: s
         db,
         """
         INSERT INTO transactions(
-            id, project, date, member, type, category1, category2,
+            id, project, date, member, to_member, type, category1, category2,
             amount_cents, note, created_at, updated_at, device_id, is_deleted
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             project=excluded.project,
             date=excluded.date,
             member=excluded.member,
+            to_member=excluded.to_member,
             type=excluded.type,
             category1=excluded.category1,
             category2=excluded.category2,
@@ -221,8 +486,8 @@ async def upsert_transaction(db: Any, payload: TransactionIn, fallback_device: s
             is_deleted=excluded.is_deleted
         """,
         (
-            txid, payload.project, payload.date, payload.member, payload.type,
-            payload.category1, payload.category2, payload.amount_cents,
+            txid, payload.project, payload.date, payload.member, to_member, payload.type,
+            cat1, cat2, payload.amount_cents,
             payload.note, created, incoming, device, int(payload.is_deleted)
         ),
     )
@@ -245,6 +510,41 @@ async def admin_login(request: Request, body: AdminLogin):
     if not hmac.compare_digest(body.password, configured):
         raise HTTPException(401, "管理员密码错误")
     return {"access_token": make_admin_token(request)}
+
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request):
+    return {
+        "auth_enabled": user_auth_enabled(request),
+        "users": ["Jerry", "Flora"],
+    }
+
+
+@app.post("/api/auth/login")
+async def user_login(request: Request, body: UserLogin):
+    if body.member not in ("Jerry", "Flora"):
+        raise HTTPException(400, "无效的成员账户")
+    pw_map = configured_user_passwords(request)
+    if not pw_map:
+        raise HTTPException(503, "成员登录密码尚未配置")
+    configured = pw_map.get(body.member)
+    if not configured:
+        raise HTTPException(503, f"{body.member} 密码尚未配置")
+    if not hmac.compare_digest(body.password, configured):
+        raise HTTPException(401, "密码错误")
+    return {
+        "access_token": make_user_token(request, body.member),
+        "member": body.member,
+        "partner": partner_of(body.member),
+    }
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request, x_user_token: Optional[str] = Header(default=None)):
+    member = verify_user_token(request, x_user_token)
+    if not member:
+        raise HTTPException(401, "未登录或登录已过期")
+    return {"member": member, "partner": partner_of(member)}
 
 
 @app.get("/api/transactions", response_model=list[dict])
@@ -273,8 +573,8 @@ async def get_transactions(
         clauses.append("category1 = ?")
         args.append(category)
     if member:
-        clauses.append("member = ?")
-        args.append(member)
+        clauses.append("(member = ? OR to_member = ?)")
+        args.extend([member, member])
     if q:
         clauses.append("(project LIKE ? OR note LIKE ?)")
         args.extend([f"%{q}%", f"%{q}%"])
@@ -291,9 +591,23 @@ async def create_transaction(
     request: Request,
     payload: TransactionIn,
     x_device_id: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
 ):
+    db = db_of(request)
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    if user_auth_enabled(request) and not admin and not user:
+        raise HTTPException(401, "请先登录 Jerry 或 Flora 账户")
     payload.device_id = payload.device_id or x_device_id or "unknown"
-    return await upsert_transaction(db_of(request), payload, x_device_id or "unknown")
+    if not admin and user:
+        if tx_involves_joint(payload.member, payload.to_member):
+            proposed = build_proposed_tx_dict(payload, x_device_id or "unknown")
+            req = await queue_approval_request(db, "create", proposed["id"], proposed, None, user, payload.note)
+            return {"pending_approval": True, "approval": req}
+        if payload.member != user:
+            raise HTTPException(403, f"只能记入 {user} 或共同账户")
+    return await upsert_transaction(db, payload, x_device_id or "unknown")
 
 
 @app.put("/api/transactions/{tx_id}", response_model=dict)
@@ -303,18 +617,26 @@ async def update_transaction(
     payload: TransactionIn,
     x_device_id: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
 ):
     db = db_of(request)
     existing = await first_row(db, "SELECT * FROM transactions WHERE id = ? LIMIT 1", (tx_id,))
     if not existing:
         raise HTTPException(404, "记录不存在")
-    admin = False
-    try:
-        verify_admin(request, authorization)
-        admin = True
-    except HTTPException:
-        pass
-    if not admin and existing["device_id"] != (x_device_id or ""):
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    existing_dict = row_tx(existing)
+    if user_auth_enabled(request) and not admin:
+        if not user:
+            raise HTTPException(401, "请先登录 Jerry 或 Flora 账户")
+        if tx_involves_joint(existing_dict["member"], existing_dict.get("to_member")) or tx_involves_joint(payload.member, payload.to_member):
+            payload.id = tx_id
+            proposed = build_proposed_tx_dict(payload, existing["device_id"], existing_dict)
+            req = await queue_approval_request(db, "update", tx_id, proposed, existing_dict, user, payload.note)
+            return {"pending_approval": True, "approval": req}
+        if existing_dict["member"] != user or payload.member != user:
+            raise HTTPException(403, f"只能修改 {user} 或共同账户记录")
+    elif not admin and existing["device_id"] != (x_device_id or ""):
         raise HTTPException(403, "只能修改自己设备创建的记录")
     payload.id = tx_id
     payload.device_id = existing["device_id"]
@@ -327,18 +649,24 @@ async def delete_transaction(
     tx_id: str,
     x_device_id: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
 ):
     db = db_of(request)
     existing = await first_row(db, "SELECT * FROM transactions WHERE id = ? LIMIT 1", (tx_id,))
     if not existing:
         raise HTTPException(404, "记录不存在")
-    admin = False
-    try:
-        verify_admin(request, authorization)
-        admin = True
-    except HTTPException:
-        pass
-    if not admin and existing["device_id"] != (x_device_id or ""):
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    existing_dict = row_tx(existing)
+    if user_auth_enabled(request) and not admin:
+        if not user:
+            raise HTTPException(401, "请先登录 Jerry 或 Flora 账户")
+        if tx_involves_joint(existing_dict["member"], existing_dict.get("to_member")):
+            req = await queue_approval_request(db, "delete", tx_id, None, existing_dict, user, existing_dict.get("note"))
+            return {"pending_approval": True, "approval": req}
+        if existing_dict["member"] != user:
+            raise HTTPException(403, f"只能删除 {user} 或共同账户记录")
+    elif not admin and existing["device_id"] != (x_device_id or ""):
         raise HTTPException(403, "只能删除自己设备创建的记录")
     await run_sql(db, "UPDATE transactions SET is_deleted = 1, updated_at = ? WHERE id = ?", (utc_now(), tx_id))
     saved = await first_row(db, "SELECT * FROM transactions WHERE id = ? LIMIT 1", (tx_id,))
@@ -385,6 +713,8 @@ async def summary(
 
     for row in rows:
         typ = str(row["type"])
+        if typ == "transfer":
+            continue
         amount = int(row["amount_cents"])
         totals[typ] += amount
         if typ == "expense":
@@ -509,27 +839,271 @@ async def delete_member(request: Request, mid: str, authorization: Optional[str]
     row = await first_row(db, "SELECT * FROM members WHERE id=?", (mid,))
     if not row:
         raise HTTPException(404, "成员不存在")
-    usage = await first_row(db, "SELECT COUNT(*) AS count FROM transactions WHERE is_deleted=0 AND member=?", (row["name"],))
+    usage = await first_row(db, "SELECT COUNT(*) AS count FROM transactions WHERE is_deleted=0 AND (member=? OR to_member=?)", (row["name"], row["name"]))
     if int(usage["count"]) > 0:
         raise HTTPException(409, f"该成员已被 {usage['count']} 条记录使用，不能直接删除")
     await run_sql(db, "UPDATE members SET is_active=0,updated_at=? WHERE id=?", (utc_now(), mid))
     return {"ok": True}
 
 
-@app.post("/api/sync")
-async def sync(request: Request, body: SyncRequest):
+@app.get("/api/budgets", response_model=list[dict])
+async def get_budgets(request: Request):
+    rows = await raw_rows(db_of(request), "SELECT * FROM budgets ORDER BY scope_type, scope_key")
+    return [row_budget(r) for r in rows]
+
+
+@app.put("/api/budgets", response_model=list[dict])
+async def save_budgets(
+    request: Request,
+    body: list[BudgetIn],
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin(request, authorization)
     db = db_of(request)
+    for item in body:
+        await upsert_budget(db, item)
+    rows = await raw_rows(db, "SELECT * FROM budgets ORDER BY scope_type, scope_key")
+    return [row_budget(r) for r in rows]
+
+
+@app.get("/api/approvals", response_model=list[dict])
+async def list_approvals(request: Request):
+    rows = await raw_rows(
+        db_of(request),
+        "SELECT * FROM approval_requests ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 200",
+    )
+    return [row_approval(r) for r in rows]
+
+
+@app.post("/api/approvals/batch", response_model=dict)
+async def batch_decide_approvals(
+    request: Request,
+    body: BatchApprovalDecision,
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    if body.decision not in ("approve", "reject"):
+        raise HTTPException(400, "无效的批量审批操作")
+    db = db_of(request)
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    if not admin and not user:
+        raise HTTPException(401, "请先登录 Jerry 或 Flora 账户")
+    now = utc_now()
+    decided_by = user or "管理员"
+    note = body.note.strip() if body.note else None
+    processed: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    for aid in body.ids:
+        req_row = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+        if not req_row:
+            skipped.append({"id": aid, "reason": "审批单不存在"})
+            continue
+        if req_row["status"] != "pending":
+            skipped.append({"id": aid, "reason": "已处理"})
+            continue
+        if not admin and user != req_row["approver"]:
+            skipped.append({"id": aid, "reason": f"需由 {req_row['approver']} 审批"})
+            continue
+        if body.decision == "approve":
+            if req_row["action"] == "delete":
+                await run_sql(db, "UPDATE transactions SET is_deleted = 1, updated_at = ? WHERE id = ?", (now, req_row["target_tx_id"]))
+            else:
+                payload = json.loads(req_row["payload_json"] or "{}")
+                payload["id"] = req_row["target_tx_id"]
+                payload["updated_at"] = now
+                await upsert_transaction(db, TransactionIn(**payload), payload.get("device_id") or "approved")
+            status = "approved"
+        else:
+            status = "rejected"
+        await run_sql(
+            db,
+            "UPDATE approval_requests SET status=?, decided_at=?, decided_by=?, decision_note=? WHERE id=?",
+            (status, now, decided_by, note, aid),
+        )
+        saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+        processed.append(row_approval(saved or req_row))
+
+    return {"processed": processed, "skipped": skipped}
+
+
+@app.post("/api/approvals/{aid}/approve", response_model=dict)
+async def approve_request(
+    request: Request,
+    aid: str,
+    body: Optional[ApprovalDecision] = None,
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    db = db_of(request)
+    req_row = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    if not req_row:
+        raise HTTPException(404, "审批单不存在")
+    if req_row["status"] != "pending":
+        raise HTTPException(409, "该审批单已处理")
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    if not admin and user != req_row["approver"]:
+        raise HTTPException(403, f"需要 {req_row['approver']} 登录审批")
+
+    action = req_row["action"]
+    now = utc_now()
+    if action == "delete":
+        await run_sql(db, "UPDATE transactions SET is_deleted = 1, updated_at = ? WHERE id = ?", (now, req_row["target_tx_id"]))
+    else:
+        payload = json.loads(req_row["payload_json"] or "{}")
+        payload["id"] = req_row["target_tx_id"]
+        payload["updated_at"] = now
+        await upsert_transaction(db, TransactionIn(**payload), payload.get("device_id") or "approved")
+
+    decided_by = user or "管理员"
+    note = body.note.strip() if body and body.note else None
+    await run_sql(
+        db,
+        "UPDATE approval_requests SET status='approved', decided_at=?, decided_by=?, decision_note=? WHERE id=?",
+        (now, decided_by, note, aid),
+    )
+    saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    return row_approval(saved or req_row)
+
+
+@app.post("/api/approvals/{aid}/reject", response_model=dict)
+async def reject_request(
+    request: Request,
+    aid: str,
+    body: Optional[ApprovalDecision] = None,
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    db = db_of(request)
+    req_row = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    if not req_row:
+        raise HTTPException(404, "审批单不存在")
+    if req_row["status"] != "pending":
+        raise HTTPException(409, "该审批单已处理")
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    if not admin and user != req_row["approver"]:
+        raise HTTPException(403, f"需要 {req_row['approver']} 登录处理")
+    now = utc_now()
+    decided_by = user or "管理员"
+    note = body.note.strip() if body and body.note else None
+    await run_sql(
+        db,
+        "UPDATE approval_requests SET status='rejected', decided_at=?, decided_by=?, decision_note=? WHERE id=?",
+        (now, decided_by, note, aid),
+    )
+    saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    return row_approval(saved or req_row)
+
+
+@app.post("/api/approvals/{aid}/cancel", response_model=dict)
+async def cancel_request(
+    request: Request,
+    aid: str,
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    db = db_of(request)
+    req_row = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    if not req_row:
+        raise HTTPException(404, "审批单不存在")
+    if req_row["status"] != "pending":
+        raise HTTPException(409, "该审批单已处理")
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+    if not admin and user != req_row["requested_by"]:
+        raise HTTPException(403, "只能撤回自己发起的审批")
+    now = utc_now()
+    decided_by = user or "管理员"
+    await run_sql(
+        db,
+        "UPDATE approval_requests SET status='cancelled', decided_at=?, decided_by=? WHERE id=?",
+        (now, decided_by, aid),
+    )
+    saved = await first_row(db, "SELECT * FROM approval_requests WHERE id = ? LIMIT 1", (aid,))
+    return row_approval(saved or req_row)
+
+
+@app.post("/api/sync")
+async def sync(
+    request: Request,
+    body: SyncRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    db = db_of(request)
+    auth_on = user_auth_enabled(request)
+    admin = is_admin_authorized(request, authorization)
+    user = verify_user_token(request, x_user_token)
+
+    accepted: list[dict[str, Any]] = []
+    queued_approvals: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    if body.changes and auth_on and not admin and not user:
+        raise HTTPException(401, "请先登录 Jerry 或 Flora 账户后再同步改动")
+    if body.budget_changes and not admin:
+        raise HTTPException(403, "所有人的预算仅限管理员修改")
+
     for tx in body.changes:
-        await upsert_transaction(db, tx, body.device_id)
+        existing = await first_row(db, "SELECT * FROM transactions WHERE id = ? LIMIT 1", (tx.id,)) if tx.id else None
+        existing_dict = row_tx(existing) if existing else None
+
+        if not admin and user:
+            involves_joint = tx_involves_joint(tx.member, tx.to_member) or (
+                existing_dict is not None and tx_involves_joint(existing_dict["member"], existing_dict.get("to_member"))
+            )
+            if involves_joint:
+                action = "delete" if tx.is_deleted and existing_dict else ("update" if existing_dict else "create")
+                proposed = None if action == "delete" else build_proposed_tx_dict(tx, body.device_id, existing_dict)
+                queued = await queue_approval_request(
+                    db,
+                    action=action,
+                    target_tx_id=(proposed["id"] if proposed else tx.id),
+                    payload_dict=proposed,
+                    before_dict=existing_dict,
+                    requested_by=user,
+                    reason=tx.note,
+                )
+                queued_approvals.append(queued)
+                continue
+            if existing_dict and existing_dict["member"] != user:
+                rejected.append({"id": tx.id, "reason": f"只能修改 {user} 或共同账户记录"})
+                continue
+            if tx.member != user:
+                rejected.append({"id": tx.id, "reason": f"只能记入 {user} 或共同账户"})
+                continue
+
+        saved = await upsert_transaction(db, tx, body.device_id)
+        accepted.append(saved)
+
+    for item in body.budget_changes:
+        if not admin:
+            rejected.append({"id": item.id or f"{item.scope_type}:{item.scope_key}", "reason": "所有人的预算仅限管理员修改"})
+            continue
+        await upsert_budget(db, item)
+
     transactions = await raw_rows(db, "SELECT * FROM transactions ORDER BY date DESC, created_at DESC")
     cats = await raw_rows(db, "SELECT * FROM categories WHERE is_active=1 ORDER BY type,sort_order,name")
     mems = await raw_rows(db, "SELECT * FROM members WHERE is_active=1 ORDER BY sort_order,name")
+    budgets = await raw_rows(db, "SELECT * FROM budgets ORDER BY scope_type, scope_key")
+    approvals = await raw_rows(
+        db,
+        "SELECT * FROM approval_requests ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 200",
+    )
     return {
         "server_time": utc_now(),
-        "accepted": [row_tx(await first_row(db, "SELECT * FROM transactions WHERE id=?", (tx.id,))) for tx in body.changes if tx.id],
+        "auth_enabled": auth_on,
+        "accepted": accepted,
+        "queued_approvals": queued_approvals,
+        "rejected": rejected,
         "transactions": [row_tx(r) for r in transactions],
         "categories": [row_category(r) for r in cats],
         "members": [row_member(r) for r in mems],
+        "budgets": [row_budget(r) for r in budgets],
+        "approvals": [row_approval(r) for r in approvals],
     }
 
 
@@ -677,8 +1251,9 @@ async def backup(request: Request, authorization: Optional[str] = Header(default
     transactions = await raw_rows(db, "SELECT * FROM transactions ORDER BY date,created_at")
     categories = await raw_rows(db, "SELECT * FROM categories ORDER BY type,sort_order,name")
     members = await raw_rows(db, "SELECT * FROM members ORDER BY sort_order,name")
+    budgets = await raw_rows(db, "SELECT * FROM budgets ORDER BY scope_type,scope_key")
     payload = json.dumps(
-        {"version": 1, "exported_at": utc_now(), "transactions": transactions, "categories": categories, "members": members},
+        {"version": 2, "exported_at": utc_now(), "transactions": transactions, "categories": categories, "members": members, "budgets": budgets},
         ensure_ascii=False,
         indent=2,
     ).encode("utf-8")
