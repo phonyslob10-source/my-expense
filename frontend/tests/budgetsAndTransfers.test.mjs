@@ -269,8 +269,8 @@ test('StatsPage quick-range, admin-only budget editor save, sub-page detail, and
   assert.ok(screen.getByText('各账户月度预算'))
   fireEvent.click(screen.getByRole('button', { name: /Jerry.*2,500\.00/ }))
   assert.ok(screen.getByText('Jerry 月度预算中心'))
-  fireEvent.click(screen.getByRole('button', { name: /趋势与资产/ }))
-  assert.ok(screen.getByRole('heading', { name: '趋势与资产' }))
+  fireEvent.click(screen.getByRole('button', { name: /收支与结余趋势/ }))
+  assert.ok(screen.getByRole('heading', { name: '收支与结余趋势' }))
   assert.ok(screen.getByText('月度收支趋势'))
   assert.ok(screen.getByText('累计总余额曲线'))
   assert.equal(screen.queryByText('大额支出 Top 5'), null)
@@ -279,6 +279,11 @@ test('StatsPage quick-range, admin-only budget editor save, sub-page detail, and
   fireEvent.click(screen.getByRole('button', { name: /对比与分担/ }))
   assert.ok(screen.getByText('月度个人支出对比'))
   assert.ok(screen.getByRole('button', { name: /点击补充本月主要原因/ }))
+  fireEvent.click(screen.getByRole('button', { name: '返回统计概览' }))
+  fireEvent.click(screen.getByRole('button', { name: /总资产分布/ }))
+  assert.ok(screen.getByRole('heading', { name: '总资产分布' }))
+  assert.ok(screen.getByText('全家庭总净资产'))
+  assert.ok(screen.getByText('公积金自动记账'))
 
   // Theme toggle persists and sets data-theme.
   fireEvent.click(screen.getByRole('button', { name: /设置/ }))

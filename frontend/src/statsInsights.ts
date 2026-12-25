@@ -374,6 +374,78 @@ export function computeMonthlyPersonalCompare(
   return { rows, totalFlora, totalJerry, totalDiff: totalFlora - totalJerry }
 }
 
+export interface JointCockpitMetrics {
+  balanceCents: number
+  totalTransferInCents: number
+  totalExpenseCents: number
+  monthsCounted: number
+  allMonthlyAvgCents: number
+  dailyMonthlyAvgCents: number
+  allRunwayMonths: number | null
+  dailyRunwayMonths: number | null
+}
+
+export function computeJointCockpitMetrics(
+  allTransactions: Transaction[],
+  endDateStr: string,
+  monthsWindow = 6
+): JointCockpitMetrics {
+  let totalTransferInCents = 0
+  let totalIncomeCents = 0
+  let totalTransferOutCents = 0
+  let totalExpenseCents = 0
+
+  const e = toUtcDate(endDateStr)
+  const months: string[] = []
+  for (let i = 0; i < monthsWindow; i++) {
+    const d = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth() - i, 1))
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`)
+  }
+  const monthSet = new Set(months)
+  const activeMonths = new Set<string>()
+  let windowAllCents = 0
+  let windowRentCents = 0
+
+  for (const t of allTransactions) {
+    if (t.is_deleted) continue
+    const isMemberJoint = isJointAccountName(t.member)
+    const isToJoint = Boolean(t.to_member && isJointAccountName(t.to_member))
+    if (t.type === 'transfer') {
+      if (isToJoint) totalTransferInCents += t.amount_cents
+      if (isMemberJoint) totalTransferOutCents += t.amount_cents
+    } else if (isMemberJoint) {
+      if (t.type === 'income') totalIncomeCents += t.amount_cents
+      else if (t.type === 'expense') {
+        totalExpenseCents += t.amount_cents
+        const ym = t.date.slice(0, 7)
+        if (monthSet.has(ym)) {
+          activeMonths.add(ym)
+          windowAllCents += t.amount_cents
+          if ((t.project || '').includes('房租')) windowRentCents += t.amount_cents
+        }
+      }
+    }
+  }
+
+  const balanceCents = totalIncomeCents + totalTransferInCents - totalExpenseCents - totalTransferOutCents
+  const monthsCounted = Math.max(1, activeMonths.size || monthsWindow)
+  const allMonthlyAvgCents = Math.round(windowAllCents / monthsCounted)
+  const dailyMonthlyAvgCents = Math.round((windowAllCents - windowRentCents) / monthsCounted)
+  const allRunwayMonths = allMonthlyAvgCents > 0 ? Math.max(0, balanceCents / allMonthlyAvgCents) : null
+  const dailyRunwayMonths = dailyMonthlyAvgCents > 0 ? Math.max(0, balanceCents / dailyMonthlyAvgCents) : null
+
+  return {
+    balanceCents,
+    totalTransferInCents,
+    totalExpenseCents,
+    monthsCounted,
+    allMonthlyAvgCents,
+    dailyMonthlyAvgCents,
+    allRunwayMonths,
+    dailyRunwayMonths,
+  }
+}
+
 export function groupIncomeByCategory(txInRange: Transaction[]): { name: string; value: number }[] {
   const map: Record<string, number> = {}
   txInRange

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   computeCumulativeBalanceSeries,
+  computeJointCockpitMetrics,
   computeJointShare,
   computeMonthlyPersonalCompare,
   computeMonthlyTrend,
@@ -200,4 +201,38 @@ test('computePeriodInsights computes attributed netDeltaPct across periods', () 
   const res = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Jerry')
   assert.equal(res.savingsAttributedNet, 300000)
   assert.equal(res.netDeltaPct, -50)
+
+  // Configurable split ratio (3:2) updates both overview and monthly trend
+  const custom = computePeriodInsights(rows, '2026-12-01', '2026-12-31', '2026-12-25', 'Jerry', { Jerry: 3, Flora: 2 })
+  assert.equal(custom.savingsAttributedJointExpense, 540000)
+  assert.equal(custom.savingsShareLabel, '3/5')
+  assert.equal(custom.savingsAttributedNet, 260000)
+  const customTrend = computeMonthlyTrend(rows, '2026-12-31', 2, 'Jerry', { Jerry: 3, Flora: 2 })
+  assert.equal(customTrend.points[1].expense, 7400)
+  assert.equal(customTrend.points[1].net, 2600)
+})
+
+test('computeJointCockpitMetrics separates rent pulses from daily runway accurately', () => {
+  const rows = [
+    tx('tr-1', '2026-07-01', 'Jerry', 'transfer', 2563939, { to_member: 'Jerry&Flora' }),
+    tx('tr-2', '2026-07-01', 'Flora', 'transfer', 2050925, { to_member: 'Jerry&Flora' }),
+    tx('jf-06', '2026-06-25', 'Jerry&Flora', 'expense', 250000, { project: '电动车' }),
+    tx('jf-07', '2026-07-10', 'Jerry&Flora', 'expense', 184600, { project: '买菜' }),
+    tx('jf-08', '2026-08-10', 'Jerry&Flora', 'expense', 449258, { project: '日用' }),
+    tx('jf-08r', '2026-08-21', 'Jerry&Flora', 'expense', 200000, { project: '房租押金垫付' }),
+    tx('jf-09', '2026-09-10', 'Jerry&Flora', 'expense', 90740, { project: '吃饭' }),
+    tx('jf-09r', '2026-09-17', 'Jerry&Flora', 'expense', 980000, { project: '房租' }),
+    tx('jf-10', '2026-10-10', 'Jerry&Flora', 'expense', 224950, { project: '买菜' }),
+    tx('jf-10r', '2026-10-24', 'Jerry&Flora', 'expense', 200000, { project: '房租垫付' }),
+    tx('jf-11', '2026-11-10', 'Jerry&Flora', 'expense', 112316, { project: '水电气' }),
+    tx('jf-12', '2026-12-10', 'Jerry&Flora', 'expense', 278000, { project: '聚餐' }),
+    tx('jf-12r', '2026-12-14', 'Jerry&Flora', 'expense', 1180000, { project: '房租' }),
+  ]
+  const m = computeJointCockpitMetrics(rows, '2026-12-31', 6)
+  assert.equal(m.balanceCents, 465000)
+  assert.equal(m.monthsCounted, 6)
+  assert.equal(m.allMonthlyAvgCents, 649977)
+  assert.equal(m.dailyMonthlyAvgCents, 223311)
+  assert.equal(Math.round(m.allRunwayMonths * 10) / 10, 0.7)
+  assert.equal(Math.round(m.dailyRunwayMonths * 10) / 10, 2.1)
 })

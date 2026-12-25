@@ -53,6 +53,29 @@ export interface MonthNote {
   updated_at: string
 }
 
+export interface AppSettings {
+  joint_split_jerry: number
+  joint_split_flora: number
+  pf_monthly_jerry_cents: number
+  pf_monthly_flora_cents: number
+  pf_start_month_jerry: string
+  pf_start_month_flora: string
+  pf_auto_enabled: boolean
+}
+
+export type AssetEntryKind = 'provident_fund' | 'asset' | 'liability'
+
+export interface AssetEntry {
+  id: string
+  member: string
+  kind: AssetEntryKind
+  name: string
+  month: string | null
+  amount_cents: number
+  include_in_savings: boolean
+  updated_at: string
+}
+
 export interface ApprovalRequest {
   id: string
   action: ApprovalAction
