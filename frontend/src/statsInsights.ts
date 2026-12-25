@@ -1,4 +1,31 @@
+import { isJointAccountName } from './accountLayout'
 import type { Transaction } from './types'
+
+export const DEFAULT_JOINT_SPLIT_WEIGHTS: Readonly<Record<string, number>> = {
+  Jerry: 5,
+  Flora: 4,
+}
+
+export function computeJointShare(
+  jointExpenseCents: number,
+  memberName: string,
+  weights: Readonly<Record<string, number>> = DEFAULT_JOINT_SPLIT_WEIGHTS
+): { cents: number; label: string } | null {
+  const entries = Object.entries(weights).filter(([, w]) => Number.isFinite(w) && w > 0)
+  const idx = entries.findIndex(([name]) => name === memberName)
+  if (idx === -1 || entries.length === 0) return null
+  const totalWeight = entries.reduce((sum, [, w]) => sum + w, 0)
+  const memberWeight = entries[idx][1]
+  const label = `${memberWeight}/${totalWeight}`
+  if (jointExpenseCents <= 0) return { cents: 0, label }
+  if (idx === entries.length - 1) {
+    const priorSum = entries
+      .slice(0, idx)
+      .reduce((sum, [, w]) => sum + Math.round((jointExpenseCents * w) / totalWeight), 0)
+    return { cents: jointExpenseCents - priorSum, label }
+  }
+  return { cents: Math.round((jointExpenseCents * memberWeight) / totalWeight), label }
+}
 
 const DAY_MS = 86_400_000
 
@@ -46,6 +73,10 @@ export interface PeriodInsights {
   income: number
   net: number
   savingsRatePct: number | null
+  savingsAttributedJointExpense: number
+  savingsAttributedNet: number
+  savingsShareLabel: string | null
+  isJointAccount: boolean
   dailyAvgExpense: number
   projectedExpense: number | null
   elapsedDays: number
@@ -60,13 +91,11 @@ export function computePeriodInsights(
   start: string,
   end: string,
   todayStr: string,
-  memberFilter = 'ALL'
+  memberFilter = 'ALL',
+  jointSplitWeights: Readonly<Record<string, number>> = DEFAULT_JOINT_SPLIT_WEIGHTS
 ): PeriodInsights {
-  const active = allTransactions.filter(t =>
-    !t.is_deleted &&
-    t.type !== 'transfer' &&
-    (memberFilter === 'ALL' || t.member === memberFilter)
-  )
+  const nonTransfer = allTransactions.filter(t => !t.is_deleted && t.type !== 'transfer')
+  const active = nonTransfer.filter(t => memberFilter === 'ALL' || t.member === memberFilter)
   const currTx = active.filter(t => t.date >= start && t.date <= end)
   const prev = previousPeriodRange(start, end)
   const prevTx = active.filter(t => t.date >= prev.start && t.date <= prev.end)
@@ -74,6 +103,19 @@ export function computePeriodInsights(
   const expense = sumCents(currTx, 'expense')
   const income = sumCents(currTx, 'income')
   const net = income - expense
+
+  const isJointAccount = memberFilter !== 'ALL' && isJointAccountName(memberFilter)
+  const jointExpenseCents = memberFilter !== 'ALL' && !isJointAccount
+    ? sumCents(
+        nonTransfer.filter(t => isJointAccountName(t.member) && t.date >= start && t.date <= end),
+        'expense'
+      )
+    : 0
+  const share = memberFilter !== 'ALL' && !isJointAccount
+    ? computeJointShare(jointExpenseCents, memberFilter, jointSplitWeights)
+    : null
+  const savingsAttributedJointExpense = share?.cents ?? 0
+  const savingsAttributedNet = income - (expense + savingsAttributedJointExpense)
 
   const prevExpense = sumCents(prevTx, 'expense')
   const prevIncome = sumCents(prevTx, 'income')
@@ -91,13 +133,17 @@ export function computePeriodInsights(
 
   const dailyAvgExpense = Math.round(expense / elapsedDays)
   const projectedExpense = inProgress ? Math.round((expense / elapsedDays) * totalDays) : null
-  const savingsRatePct = income > 0 ? Math.round((net / income) * 1000) / 10 : null
+  const savingsRatePct = income > 0 ? Math.round((savingsAttributedNet / income) * 1000) / 10 : null
 
   return {
     expense,
     income,
     net,
     savingsRatePct,
+    savingsAttributedJointExpense,
+    savingsAttributedNet,
+    savingsShareLabel: share?.label ?? null,
+    isJointAccount,
     dailyAvgExpense,
     projectedExpense,
     elapsedDays,
@@ -114,19 +160,19 @@ export interface MonthlyTrendPoint {
   expense: number
   income: number
   net: number
+  savingsRatePct: number | null
 }
 
 export function computeMonthlyTrend(
   allTransactions: Transaction[],
   endDateStr: string,
   monthsCount = 6,
-  memberFilter = 'ALL'
+  memberFilter = 'ALL',
+  jointSplitWeights: Readonly<Record<string, number>> = DEFAULT_JOINT_SPLIT_WEIGHTS
 ): { points: MonthlyTrendPoint[]; avgExpense: number } {
-  const active = allTransactions.filter(t =>
-    !t.is_deleted &&
-    t.type !== 'transfer' &&
-    (memberFilter === 'ALL' || t.member === memberFilter)
-  )
+  const nonTransfer = allTransactions.filter(t => !t.is_deleted && t.type !== 'transfer')
+  const active = nonTransfer.filter(t => memberFilter === 'ALL' || t.member === memberFilter)
+  const isJointAccount = memberFilter !== 'ALL' && isJointAccountName(memberFilter)
   const e = toUtcDate(endDateStr)
   const months: string[] = []
   for (let i = monthsCount - 1; i >= 0; i--) {
@@ -134,8 +180,8 @@ export function computeMonthlyTrend(
     months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`)
   }
 
-  const buckets = new Map<string, { expense: number; income: number }>()
-  for (const m of months) buckets.set(m, { expense: 0, income: 0 })
+  const buckets = new Map<string, { expense: number; income: number; jointExpense: number }>()
+  for (const m of months) buckets.set(m, { expense: 0, income: 0, jointExpense: 0 })
 
   for (const tx of active) {
     const m = tx.date.slice(0, 7)
@@ -145,16 +191,30 @@ export function computeMonthlyTrend(
     else if (tx.type === 'income') bucket.income += tx.amount_cents
   }
 
+  if (memberFilter !== 'ALL' && !isJointAccount && memberFilter in jointSplitWeights) {
+    for (const tx of nonTransfer) {
+      if (tx.type !== 'expense' || !isJointAccountName(tx.member)) continue
+      const bucket = buckets.get(tx.date.slice(0, 7))
+      if (bucket) bucket.jointExpense += tx.amount_cents
+    }
+  }
+
   const points: MonthlyTrendPoint[] = months.map(m => {
     const b = buckets.get(m)!
     const expenseYuan = Math.round(b.expense / 100)
     const incomeYuan = Math.round(b.income / 100)
+    const share = memberFilter !== 'ALL' && !isJointAccount
+      ? computeJointShare(b.jointExpense, memberFilter, jointSplitWeights)
+      : null
+    const attributedNetCents = b.income - (b.expense + (share?.cents ?? 0))
+    const savingsRatePct = b.income > 0 ? Math.round((attributedNetCents / b.income) * 1000) / 10 : null
     return {
       month: m,
       label: `${Number(m.slice(5, 7))}月`,
       expense: expenseYuan,
       income: incomeYuan,
       net: incomeYuan - expenseYuan,
+      savingsRatePct,
     }
   })
 

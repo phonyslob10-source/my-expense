@@ -1955,7 +1955,15 @@ function StatsPage({
               {insights.savingsRatePct === null ? '—' : `${insights.savingsRatePct.toFixed(1)}%`}
             </strong>
             <div className="health-bar-track"><i style={{ width: `${savingsBarPct}%` }} /></div>
-            <span className="health-sub">{insights.income > 0 ? '净结余 ÷ 总收入' : '当前区间暂无收入'}</span>
+            <span className="health-sub">
+              {insights.isJointAccount && insights.income === 0
+                ? '已按 5:4 归入个人'
+                : insights.income <= 0
+                  ? '当前区间暂无收入'
+                  : insights.savingsShareLabel && insights.savingsAttributedJointExpense > 0
+                    ? `含共同 ${insights.savingsShareLabel} · ${compactAxisYuan(insights.savingsAttributedJointExpense / 100)}`
+                    : '净结余 ÷ 总收入'}
+            </span>
           </div>
           <div className="stat-card health-card">
             <small>日均支出</small>
@@ -2160,7 +2168,15 @@ function StatsPage({
 
         {trend.points.some(p => p.expense > 0 || p.income > 0) && (
           <section className="panel chart">
-            <div className="panel-title">月度收支明细</div>
+            <div className="panel-head">
+              <div className="panel-title">月度收支明细</div>
+              {insights.savingsShareLabel && (
+                <span className="hint" style={{ margin: 0 }}>储蓄率含共同 {insights.savingsShareLabel}</span>
+              )}
+              {insights.isJointAccount && (
+                <span className="hint" style={{ margin: 0 }}>共同支出按 5:4 归入个人</span>
+              )}
+            </div>
             <div className="matrix-wrap">
               <table className="cross-table">
                 <thead>
@@ -2168,7 +2184,7 @@ function StatsPage({
                 </thead>
                 <tbody>
                   {[...trend.points].reverse().map(p => {
-                    const sr = p.income > 0 ? `${Math.round((p.net / p.income) * 100)}%` : '—'
+                    const sr = p.savingsRatePct === null ? '—' : `${Math.round(p.savingsRatePct)}%`
                     return (
                       <tr key={p.month}>
                         <th>{p.month}</th>
