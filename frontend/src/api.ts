@@ -1,4 +1,4 @@
-import type { ApprovalRequest, AuthMember, Budget, Category, Member, Transaction } from './types'
+import type { ApprovalRequest, AuthMember, Budget, Category, Member, MonthNote, Transaction } from './types'
 import { clearUserSession, readUserToken, saveUserSession } from './authPreferences'
 import { uid } from './utils'
 
@@ -84,6 +84,13 @@ export async function getCategories() { return request<Category[]>('/categories'
 export async function getMembers() { return request<Member[]>('/members') }
 export async function getBudgets() { return request<Budget[]>('/budgets') }
 export async function saveBudgets(budgets: Budget[]) { return request<Budget[]>('/budgets', { method: 'PUT', body: JSON.stringify(budgets) }) }
+export async function getMonthNotes() { return request<MonthNote[]>('/month-notes') }
+export async function saveMonthNote(month: string, note: string) {
+  return request<MonthNote>(`/month-notes/${encodeURIComponent(month)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ note }),
+  })
+}
 export async function loginAdmin(password: string) { const result = await request<{ access_token: string }>('/admin/login', { method: 'POST', body: JSON.stringify({ password }) }); setAdminToken(result.access_token) }
 export async function addCategory(body: Partial<Category>) { return request<Category>('/categories', { method: 'POST', body: JSON.stringify(body) }) }
 export async function updateCategory(id: string, body: Partial<Category>) { return request<Category>(`/categories/${id}`, { method: 'PUT', body: JSON.stringify({ ...body, id }) }) }

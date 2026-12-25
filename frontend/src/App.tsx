@@ -23,11 +23,13 @@ import { orderHomeAccounts } from './accountLayout'
 import { computeBudgetDashboard, type BudgetHealth, type BudgetRowItem } from './budgetInsights'
 import {
   computeCumulativeBalanceSeries,
+  computeMonthlyPersonalCompare,
   computeMonthlyTrend,
   computePayerBeneficiaryMatrix,
   computePeriodInsights,
   computeTopExpenses,
   groupIncomeByCategory,
+  type MonthlyPersonalCompareRow,
 } from './statsInsights'
 import * as api from './api'
 import type { ApprovalRequest, AuthMember, Budget, Category, Member, Transaction, TxType } from './types'
@@ -126,24 +128,43 @@ const deltaTone = (pct: number | null, invertGood = false) => {
 const moneyLabel = (value: number) => `¥${Math.round(Number(value)).toLocaleString('zh-CN')}`
 const sum = (xs: Transaction[]) => xs.reduce((s, t) => s + t.amount_cents, 0)
 
-const periodRange = (kind: 'week' | 'month' | 'year') => {
+const MONTH_NOTES_CACHE_KEY = 'expense-month-notes-cache'
+
+function readMonthNotesCache(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(MONTH_NOTES_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeMonthNotesCache(notes: Record<string, string>) {
+  try {
+    localStorage.setItem(MONTH_NOTES_CACHE_KEY, JSON.stringify(notes))
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+
+const periodRange = (kind: 'prevMonth' | 'month' | 'year') => {
   const d = new Date()
   const y = d.getFullYear()
   const m = d.getMonth()
-  const day = d.getDate()
+  const iso = (x: Date) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`
   if (kind === 'year') return { start: `${y}-01-01`, end: `${y}-12-31` }
-  if (kind === 'month') {
-    const end = new Date(y, m + 1, 0)
+  if (kind === 'prevMonth') {
     return {
-      start: `${y}-${String(m + 1).padStart(2, '0')}-01`,
-      end: `${y}-${String(m + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`,
+      start: iso(new Date(y, m - 1, 1)),
+      end: iso(new Date(y, m, 0)),
     }
   }
-  const diffToMonday = d.getDay() === 0 ? -6 : 1 - d.getDay()
-  const start = new Date(y, m, day + diffToMonday)
-  const end = new Date(y, m, day + diffToMonday + 6)
-  const iso = (x: Date) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`
-  return { start: iso(start), end: iso(end) }
+  return {
+    start: iso(new Date(y, m, 1)),
+    end: iso(new Date(y, m + 1, 0)),
+  }
 }
 
 interface BillPreset {
@@ -187,6 +208,7 @@ export default function App() {
   const [members, setMembers] = useState<Member[]>([])
   const [budgets, setBudgets] = useState<Budget[]>([])
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  const [monthNotes, setMonthNotes] = useState<Record<string, string>>(readMonthNotesCache)
   const [authEnabled, setAuthEnabled] = useState(false)
   const [currentUser, setCurrentUser] = useState<AuthMember | null>(() => readUserSession()?.member ?? null)
   const [authSheetOpen, setAuthSheetOpen] = useState(false)
@@ -254,6 +276,13 @@ export default function App() {
       if (queued > 0) setToast(`已提交 ${queued} 笔审批`)
       else if (rejectedCount > 0) setToast(`有 ${rejectedCount} 笔无权修改的改动已拦截`)
       else setToast(count ? `已同步 ${count} 项` : '数据已同步')
+      try {
+        const notesList = await api.getMonthNotes()
+        const map: Record<string, string> = {}
+        for (const item of notesList) map[item.month] = item.note
+        setMonthNotes(map)
+        writeMonthNotesCache(map)
+      } catch {}
     } catch (e) {
       setToast(e instanceof Error ? e.message : '同步失败')
     } finally {
@@ -308,6 +337,22 @@ export default function App() {
     await saveTransactionLocally(tx)
     await reloadLocal()
     if (navigator.onLine) void sync()
+  }
+
+  const saveMonthNote = async (month: string, note: string) => {
+    if (!adminMode) {
+      setToast('月度对比原因仅限管理员修改，请先在设置中进入管理员模式')
+      throw new Error('仅限管理员修改')
+    }
+    const saved = await api.saveMonthNote(month, note)
+    setMonthNotes(prev => {
+      const next = { ...prev }
+      if (saved.note) next[saved.month] = saved.note
+      else delete next[saved.month]
+      writeMonthNotesCache(next)
+      return next
+    })
+    setToast(saved.note ? '已保存原因备注' : '已清空原因备注')
   }
 
   const saveBudgets = async (items: Budget[]) => {
@@ -627,11 +672,13 @@ export default function App() {
               categories={categories}
               members={members}
               budgets={budgets}
+              monthNotes={monthNotes}
               currentUser={currentUser}
               adminMode={adminMode}
               isDark={isDark}
               onOpenTx={t => { setEditing(t); setPage('add') }}
               onOpenBudget={openBudgetEditor}
+              onSaveMonthNote={saveMonthNote}
               onJumpBills={p => { setBillPreset({ ...p, key: Date.now() }); setPage('list') }}
             />
           )}
@@ -1750,22 +1797,26 @@ function StatsPage({
   categories,
   members,
   budgets,
+  monthNotes,
   currentUser,
   adminMode,
   isDark,
   onOpenTx,
   onOpenBudget,
+  onSaveMonthNote,
   onJumpBills,
 }: {
   transactions: Transaction[]
   categories: Category[]
   members: Member[]
   budgets: Budget[]
+  monthNotes: Record<string, string>
   currentUser: AuthMember | null
   adminMode: boolean
   isDark: boolean
   onOpenTx: (t: Transaction) => void
   onOpenBudget: (account?: string) => void
+  onSaveMonthNote: (month: string, note: string) => Promise<void>
   onJumpBills: (preset: Omit<BillPreset, 'key'>) => void
 }) {
   type StatsSubView = 'overview' | 'trend' | 'structure' | 'compare'
@@ -1816,6 +1867,7 @@ function StatsPage({
   const balanceSeries = useMemo(() => computeCumulativeBalanceSeries(transactions, balanceAccount, end, trendMonths), [transactions, balanceAccount, end, trendMonths])
   const topExpenses = useMemo(() => computeTopExpenses(scopedTx, 5), [scopedTx])
   const matrix = useMemo(() => computePayerBeneficiaryMatrix(tx, activeMembers.map(m => m.name)), [tx, activeMembers])
+  const personalCompare = useMemo(() => computeMonthlyPersonalCompare(transactions, end, 6), [transactions, end])
   const budgetDashboard = useMemo(
     () => computeBudgetDashboard(transactions, budgets, categories, members, end, today(), statsAccount),
     [transactions, budgets, categories, members, end, statsAccount]
@@ -1824,13 +1876,14 @@ function StatsPage({
   const filtered1 = account1 === 'ALL' ? tx : tx.filter(t => t.member === account1)
   const filtered2 = account2 === 'ALL' ? tx : tx.filter(t => t.member === account2)
   const filteredIncome = incomeAccount === 'ALL' ? tx : tx.filter(t => t.member === incomeAccount)
+  const displayNet = insights.savingsShareLabel ? insights.savingsAttributedNet : insights.net
   const savingsBarPct = insights.savingsRatePct === null ? 0 : Math.max(0, Math.min(100, insights.savingsRatePct))
 
-  const weekR = periodRange('week')
+  const prevMonthR = periodRange('prevMonth')
   const monthR = periodRange('month')
   const yearR = periodRange('year')
   const activeQuick =
-    start === weekR.start && end === weekR.end ? 'week'
+    start === prevMonthR.start && end === prevMonthR.end ? 'prevMonth'
       : start === monthR.start && end === monthR.end ? 'month'
         : start === yearR.start && end === yearR.end ? 'year'
           : ''
@@ -1871,7 +1924,7 @@ function StatsPage({
       <div className="period-cards">
         <div className="quick-range" role="group" aria-label={label}>
           <span className="quick-range-title">快速设置</span>
-          <button type="button" className={activeQuick === 'week' ? 'selected' : ''} onClick={() => { setStart(weekR.start); setEnd(weekR.end) }}>本周</button>
+          <button type="button" className={activeQuick === 'prevMonth' ? 'selected' : ''} onClick={() => { setStart(prevMonthR.start); setEnd(prevMonthR.end) }}>上月</button>
           <button type="button" className={activeQuick === 'month' ? 'selected' : ''} onClick={() => { setStart(monthR.start); setEnd(monthR.end) }}>本月</button>
           <button type="button" className={activeQuick === 'year' ? 'selected' : ''} onClick={() => { setStart(yearR.start); setEnd(yearR.end) }}>今年</button>
         </div>
@@ -1932,8 +1985,14 @@ function StatsPage({
         <div className="two-cards stats-kpi-grid">
           <div className="stat-card kpi-balance">
             <small><i className="kpi-dot" />净结余</small>
-            <strong className={amountClass(insights.net, 'balance')}>{signedYuan(insights.net, 'balance')}</strong>
+            <strong className={amountClass(displayNet, 'balance')}>{signedYuan(displayNet, 'balance')}</strong>
             <span className={`kpi-delta is-${deltaTone(insights.netDeltaPct, false)}`}>{formatDelta(insights.netDeltaPct)}</span>
+            {insights.savingsShareLabel && insights.savingsAttributedJointExpense > 0 && (
+              <span className="health-sub">含共同 {insights.savingsShareLabel} · {compactAxisYuan(insights.savingsAttributedJointExpense / 100)}</span>
+            )}
+            {insights.isJointAccount && insights.income === 0 && (
+              <span className="health-sub">共同账户无收入</span>
+            )}
           </div>
           <div className="stat-card kpi-count">
             <small><i className="kpi-dot" />收支笔数</small>
@@ -1960,9 +2019,7 @@ function StatsPage({
                 ? '已按 5:4 归入个人'
                 : insights.income <= 0
                   ? '当前区间暂无收入'
-                  : insights.savingsShareLabel && insights.savingsAttributedJointExpense > 0
-                    ? `含共同 ${insights.savingsShareLabel} · ${compactAxisYuan(insights.savingsAttributedJointExpense / 100)}`
-                    : '净结余 ÷ 总收入'}
+                  : '净结余 ÷ 总收入'}
             </span>
           </div>
           <div className="stat-card health-card">
@@ -2074,7 +2131,11 @@ function StatsPage({
       {statsView === 'trend' && <>
         <section id="sec-trend" className="panel chart">
         <div className="chart-head">
-          <div className="panel-title">月度收支趋势</div>
+          <div className="panel-title-wrap">
+            <div className="panel-title">月度收支趋势</div>
+            {insights.savingsShareLabel && <span className="hint" style={{ margin: 0 }}>含共同 {insights.savingsShareLabel}</span>}
+            {insights.isJointAccount && <span className="hint" style={{ margin: 0 }}>共同支出按 5:4 归入个人</span>}
+          </div>
           <div className="mini-toggle" role="group" aria-label="趋势时间范围">
             <button type="button" className={trendMonths === 6 ? 'selected' : ''} onClick={() => setTrendMonths(6)}>近6月</button>
             <button type="button" className={trendMonths === 12 ? 'selected' : ''} onClick={() => setTrendMonths(12)}>近12月</button>
@@ -2171,7 +2232,7 @@ function StatsPage({
             <div className="panel-head">
               <div className="panel-title">月度收支明细</div>
               {insights.savingsShareLabel && (
-                <span className="hint" style={{ margin: 0 }}>储蓄率含共同 {insights.savingsShareLabel}</span>
+                <span className="hint" style={{ margin: 0 }}>含共同 {insights.savingsShareLabel}</span>
               )}
               {insights.isJointAccount && (
                 <span className="hint" style={{ margin: 0 }}>共同支出按 5:4 归入个人</span>
@@ -2274,6 +2335,13 @@ function StatsPage({
           />
         </section>
 
+        <MonthlyPersonalCompareSection
+          compare={personalCompare}
+          monthNotes={monthNotes}
+          adminMode={adminMode}
+          onSaveNote={onSaveMonthNote}
+        />
+
         {(jerryForFlora > 0 || floraForJerry > 0) && (
           <section className="panel chart">
             <div className="panel-title">垫付往来小结</div>
@@ -2331,6 +2399,154 @@ function StatsPage({
         </section>
       </>}
     </div>
+  )
+}
+
+function formatMonthRangeTag(rows: MonthlyPersonalCompareRow[]): string {
+  if (!rows.length) return ''
+  const newest = rows[0].month
+  const oldest = rows[rows.length - 1].month
+  if (oldest.slice(0, 4) === newest.slice(0, 4)) return `${oldest} ~ ${newest.slice(5, 7)}`
+  return `${oldest} ~ ${newest}`
+}
+
+function CompareDiffPill({ diff }: { diff: number }) {
+  if (Math.abs(diff) < 20000) {
+    const label = diff === 0 ? '已持平' : `几乎持平 · ${diff > 0 ? '+' : '-'}${moneyLabel(Math.abs(diff) / 100)}`
+    return <span className="pc-diff-pill is-flat">{label}</span>
+  }
+  if (diff > 0) return <span className="pc-diff-pill is-flora">F 多 {yuan(diff)}</span>
+  return <span className="pc-diff-pill is-jerry">J 多 {yuan(Math.abs(diff))}</span>
+}
+
+function MonthlyPersonalCompareSection({
+  compare,
+  monthNotes,
+  adminMode,
+  onSaveNote,
+}: {
+  compare: { rows: MonthlyPersonalCompareRow[]; totalFlora: number; totalJerry: number; totalDiff: number }
+  monthNotes: Record<string, string>
+  adminMode: boolean
+  onSaveNote: (month: string, note: string) => Promise<void>
+}) {
+  const [editingMonth, setEditingMonth] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [savingMonth, setSavingMonth] = useState<string | null>(null)
+  const [saveErr, setSaveErr] = useState('')
+
+  useEffect(() => {
+    if (!adminMode) {
+      setEditingMonth(null)
+      setSaveErr('')
+    }
+  }, [adminMode])
+
+  const startEdit = (month: string) => {
+    setEditingMonth(month)
+    setDraft(monthNotes[month] || '')
+    setSaveErr('')
+  }
+
+  const submitEdit = async (month: string) => {
+    if (savingMonth) return
+    setSavingMonth(month)
+    setSaveErr('')
+    try {
+      await onSaveNote(month, draft.trim())
+      setEditingMonth(null)
+    } catch (e) {
+      setSaveErr(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setSavingMonth(null)
+    }
+  }
+
+  const visibleRows = compare.rows.filter(r => r.flora > 0 || r.jerry > 0 || Boolean(monthNotes[r.month]))
+
+  return (
+    <section className="panel chart pc-section" aria-label="月度个人支出对比">
+      <div className="panel-head pc-head">
+        <div>
+          <div className="panel-title">月度个人支出对比</div>
+          <small className="pc-subtitle">不含共同账户 · 差额 = Flora − Jerry{!adminMode ? ' · 原因仅管理员可改' : ''}</small>
+        </div>
+        {visibleRows.length > 0 && <span className="pc-range-tag">{formatMonthRangeTag(visibleRows)}</span>}
+      </div>
+
+      {visibleRows.length > 0 ? (
+        <>
+          <div className="pc-summary-strip">
+            <div className="pc-summary-totals">
+              <span><i className="pc-dot is-flora" />F {yuan(compare.totalFlora)}</span>
+              <span><i className="pc-dot is-jerry" />J {yuan(compare.totalJerry)}</span>
+            </div>
+            <CompareDiffPill diff={compare.totalDiff} />
+          </div>
+
+          <div className="pc-list">
+            {visibleRows.map(r => {
+              const total = r.flora + r.jerry
+              const fPct = total > 0 ? Math.round((r.flora / total) * 100) : 50
+              const jPct = 100 - fPct
+              const note = monthNotes[r.month] || ''
+              const isEditing = editingMonth === r.month && adminMode
+              return (
+                <div className="pc-item" key={r.month}>
+                  <div className="pc-item-top">
+                    <strong className="pc-month">{r.month}</strong>
+                    <CompareDiffPill diff={r.diff} />
+                  </div>
+                  <div className="pc-bar-track" aria-hidden="true">
+                    {total > 0 ? (
+                      <>
+                        {r.flora > 0 && <i className="pc-bar-flora" style={{ width: `${fPct}%` }} />}
+                        {r.jerry > 0 && <i className="pc-bar-jerry" style={{ width: `${jPct}%` }} />}
+                      </>
+                    ) : <i className="pc-bar-empty" />}
+                  </div>
+                  <div className="pc-amounts">
+                    <span>Flora <strong>{yuan(r.flora)}</strong></span>
+                    <span><strong>{yuan(r.jerry)}</strong> Jerry</span>
+                  </div>
+
+                  {isEditing ? (
+                    <div className="pc-note-editor">
+                      <input
+                        type="text"
+                        aria-label={`${r.month}主要原因`}
+                        value={draft}
+                        maxLength={200}
+                        placeholder="写下本月差额的主要原因（留空则清空）"
+                        onChange={e => setDraft(e.target.value)}
+                      />
+                      {saveErr && <div className="pc-note-err">{saveErr}</div>}
+                      <div className="pc-note-actions">
+                        <button type="button" className="secondary" disabled={Boolean(savingMonth)} onClick={() => setEditingMonth(null)}>取消</button>
+                        <button type="button" className="primary" disabled={Boolean(savingMonth)} onClick={() => void submitEdit(r.month)}>
+                          {savingMonth === r.month ? '保存中…' : '保存'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : adminMode ? (
+                    <button type="button" className="pc-note-box is-editable" onClick={() => startEdit(r.month)}>
+                      <span className={note ? '' : 'is-placeholder'}>{note || '点击补充本月主要原因…'}</span>
+                      <span className="pc-edit-link">编辑</span>
+                    </button>
+                  ) : note ? (
+                    <div className="pc-note-box">
+                      <span>{note}</span>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="empty"><i className="empty-icon" aria-hidden="true">▤</i><span>近 6 个月暂无个人支出记录</span></div>
+      )}
+    </section>
   )
 }
 

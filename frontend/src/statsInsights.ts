@@ -120,6 +120,16 @@ export function computePeriodInsights(
   const prevExpense = sumCents(prevTx, 'expense')
   const prevIncome = sumCents(prevTx, 'income')
   const prevNet = prevIncome - prevExpense
+  const prevJointExpenseCents = memberFilter !== 'ALL' && !isJointAccount
+    ? sumCents(
+        nonTransfer.filter(t => isJointAccountName(t.member) && t.date >= prev.start && t.date <= prev.end),
+        'expense'
+      )
+    : 0
+  const prevShare = memberFilter !== 'ALL' && !isJointAccount
+    ? computeJointShare(prevJointExpenseCents, memberFilter, jointSplitWeights)
+    : null
+  const prevAttributedNet = prevIncome - (prevExpense + (prevShare?.cents ?? 0))
 
   const sDate = toUtcDate(start)
   const eDate = toUtcDate(end)
@@ -150,7 +160,7 @@ export function computePeriodInsights(
     totalDays,
     expenseDeltaPct: calcDeltaPct(expense, prevExpense),
     incomeDeltaPct: calcDeltaPct(income, prevIncome),
-    netDeltaPct: calcDeltaPct(net, prevNet),
+    netDeltaPct: calcDeltaPct(savingsAttributedNet, prevAttributedNet),
   }
 }
 
@@ -201,12 +211,13 @@ export function computeMonthlyTrend(
 
   const points: MonthlyTrendPoint[] = months.map(m => {
     const b = buckets.get(m)!
-    const expenseYuan = Math.round(b.expense / 100)
-    const incomeYuan = Math.round(b.income / 100)
     const share = memberFilter !== 'ALL' && !isJointAccount
       ? computeJointShare(b.jointExpense, memberFilter, jointSplitWeights)
       : null
-    const attributedNetCents = b.income - (b.expense + (share?.cents ?? 0))
+    const attributedExpenseCents = b.expense + (share?.cents ?? 0)
+    const expenseYuan = Math.round(attributedExpenseCents / 100)
+    const incomeYuan = Math.round(b.income / 100)
+    const attributedNetCents = b.income - attributedExpenseCents
     const savingsRatePct = b.income > 0 ? Math.round((attributedNetCents / b.income) * 1000) / 10 : null
     return {
       month: m,
@@ -325,6 +336,42 @@ export function computePayerBeneficiaryMatrix(
   })
 
   return { payers, beneficiaries, cells, rowTotals, colTotals, grandTotal }
+}
+
+export interface MonthlyPersonalCompareRow {
+  month: string
+  flora: number
+  jerry: number
+  diff: number
+}
+
+export function computeMonthlyPersonalCompare(
+  allTransactions: Transaction[],
+  endDateStr: string,
+  monthsCount = 6
+): { rows: MonthlyPersonalCompareRow[]; totalFlora: number; totalJerry: number; totalDiff: number } {
+  const e = toUtcDate(endDateStr)
+  const months: string[] = []
+  for (let i = 0; i < monthsCount; i++) {
+    const d = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth() - i, 1))
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`)
+  }
+  const buckets = new Map<string, { flora: number; jerry: number }>()
+  for (const m of months) buckets.set(m, { flora: 0, jerry: 0 })
+  for (const tx of allTransactions) {
+    if (tx.is_deleted || tx.type !== 'expense') continue
+    const bucket = buckets.get(tx.date.slice(0, 7))
+    if (!bucket) continue
+    if (tx.member === 'Flora') bucket.flora += tx.amount_cents
+    else if (tx.member === 'Jerry') bucket.jerry += tx.amount_cents
+  }
+  const rows: MonthlyPersonalCompareRow[] = months.map(m => {
+    const b = buckets.get(m)!
+    return { month: m, flora: b.flora, jerry: b.jerry, diff: b.flora - b.jerry }
+  })
+  const totalFlora = rows.reduce((s, r) => s + r.flora, 0)
+  const totalJerry = rows.reduce((s, r) => s + r.jerry, 0)
+  return { rows, totalFlora, totalJerry, totalDiff: totalFlora - totalJerry }
 }
 
 export function groupIncomeByCategory(txInRange: Transaction[]): { name: string; value: number }[] {

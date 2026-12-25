@@ -47,6 +47,12 @@ export interface Budget {
   updated_at: string
 }
 
+export interface MonthNote {
+  month: string
+  note: string
+  updated_at: string
+}
+
 export interface ApprovalRequest {
   id: string
   action: ApprovalAction
